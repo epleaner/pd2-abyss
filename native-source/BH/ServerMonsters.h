@@ -49,6 +49,7 @@ nlohmann::json Execute(void* game, UnitAny* serverPlayer, const Request& request
 nlohmann::json ObserveSnapshot(void* game, UnitAny* serverPlayer, const Request& request,
     bool includeRuntimeIdentity);
 nlohmann::json NaturalCounters();
+void BeginArrival(void* game, DWORD level, int x, int y);
 bool LateMonstersPending();
 void FlushLateMonsters(void* game);
 void RetireNaturalZone(void* game, int level);

@@ -48,6 +48,8 @@ bool PlanSummitContainers(Room1* current, UnitAny* player, int level, RunLayout&
         for (unsigned i = 0; i < count; ++i) {
             const RunTile delta = offset(i, step);
             const RunTile tile{midX + delta.x, midY + delta.y};
+            if (zone.kind == Pending::ZoneKind::TreasureFallen &&
+                RunTileDistance(entry, tile) < RoguelikeProgression::entryClearance) return false;
             Room1* room = containerRoom(tile);
             if (!room) return false;
             layout.actors[i] = tile;

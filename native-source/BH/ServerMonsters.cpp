@@ -152,6 +152,19 @@ thread_local unsigned gPopulationDepth = 0;
 thread_local int gPopulationArea = 0;
 thread_local bool gPopulationSweep = false;
 thread_local bool gRetiringRoom = false;
+// Server-thread only. The landing stays fixed even while a room sweep is
+// deferred; it never follows the player or affects movement or attacks.
+struct Arrival {
+    void* game;
+    DWORD level;
+    int x, y;
+    unsigned observed = 0, relocated = 0;
+    int closest = INT_MAX;
+    int Distance(int px, int py) const {
+        return (std::max)(std::abs(px - x), std::abs(py - y));
+    }
+};
+thread_local Arrival gArrival{};
 std::atomic<uint32_t> gPopulationCalls{0};
 void __cdecl EnterPopulation() { ++gPopulationDepth; }
 void __cdecl ExitPopulation(bool world) {
@@ -572,9 +585,17 @@ bool ValidEncounterRoster(const ServerMonsters::Request& request) {
 // Explicit encounters scale both the requested actors and their synchronous
 // native extras after construction. Never enqueue them a second time.
 thread_local unsigned gEncounterConstruction = 0;
+thread_local bool gPlacingArrival = false;
 struct EncounterConstruction {
-    EncounterConstruction() { ++gEncounterConstruction; }
-    ~EncounterConstruction() { --gEncounterConstruction; }
+    bool previous = gPlacingArrival;
+    explicit EncounterConstruction(bool arrival) {
+        ++gEncounterConstruction;
+        gPlacingArrival = arrival;
+    }
+    ~EncounterConstruction() {
+        gPlacingArrival = previous;
+        --gEncounterConstruction;
+    }
 };
 struct LateMonster {
     UnitAny* unit;
@@ -805,29 +826,35 @@ struct PalaceFloor {
         return tail != 0;
     }
 };
-bool PlanPalaceSpawn(ConstructorRecord& spawn) {
+bool PlanPopulationSpawn(ConstructorRecord& spawn, bool palace, const Arrival* entry) {
     PalaceFloor floor;
-    if (!floor.Build(spawn.room)) return false;
+    if (palace && !floor.Build(spawn.room)) return false;
     const CollMap* map = spawn.room->Coll;
+    if (!Valid(map)) return false;
+    const uint64_t cells = uint64_t(map->dwSizeGameX) * map->dwSizeGameY;
+    if (!cells || cells > 65536 || !Readable(map->pMapStart, size_t(cells) * sizeof(WORD))) return false;
+    const int width = map->dwSizeGameX;
     int best = -1;
     int64_t nearest = INT64_MAX;
-    for (int pos = 0; pos < 40 * int(map->dwSizeGameY); ++pos) {
-        if (!floor.reachable[pos]) continue;
-        const int64_t dx = int64_t(map->dwPosGameX) + pos % 40 - spawn.x;
-        const int64_t dy = int64_t(map->dwPosGameY) + pos / 40 - spawn.y;
-        const int64_t distance = (std::max)(std::abs(dx), std::abs(dy));
+    for (int pos = width + 1; pos < int(cells) - width - 1; ++pos) {
+        if (pos % width == 0 || pos % width == width - 1 ||
+            (palace && !floor.reachable[pos])) continue;
+        const int x = map->dwPosGameX + pos % width;
+        const int y = map->dwPosGameY + pos / width;
+        if (entry && entry->Distance(x, y) < RoguelikeProgression::entryClearance) continue;
+        const int64_t distance = (std::max)(std::abs(int64_t(x) - spawn.x), std::abs(int64_t(y) - spawn.y));
         if (distance >= nearest) continue;
         WORD occupied = 0;
-        for (int offset : {-40, 0, 40}) for (int x = -1; x <= 1; ++x)
-            occupied |= map->pMapStart[pos + offset + x];
+        for (int offset : {-width, 0, width}) for (int dx = -1; dx <= 1; ++dx)
+            occupied |= map->pMapStart[pos + offset + dx];
         if (occupied & 0x3F89) continue;
         nearest = distance;
         best = pos;
         if (!distance) break;
     }
     if (best < 0) return false;
-    spawn.x = map->dwPosGameX + best % 40;
-    spawn.y = map->dwPosGameY + best / 40;
+    spawn.x = map->dwPosGameX + best % width;
+    spawn.y = map->dwPosGameY + best / width;
     spawn.extra = -1;
     return true;
 }
@@ -867,17 +894,32 @@ UnitAny* __fastcall NaturalHook(ConstructorRecord* record) {
     }
     const bool nativeExtra = configuredArea &&
         ServerSpawns::PreserveNativeMonsterClass(record->game, configuredArea, originalClass);
-    // EEF10 can search around the request, past a wall. Use its exact-tile
-    // mode on the palace maps, without changing the caller's pack origin.
+    // EEF10 can search around a request. Pin nearby packs (including
+    // minions created inside the native constructor) to checked tiles.
+    const bool arrival = (gPopulationDepth || gPlacingArrival) &&
+        !gRetiringRoom && readableRecord && record->game == gArrival.game &&
+        Valid(record->room) && Valid(record->room->pRoom2) &&
+        Valid(record->room->pRoom2->pLevel) &&
+        record->room->pRoom2->pLevel->dwLevelNo == gArrival.level;
+    const bool palace = configured && PalaceCombatMap(record->room->pRoom2->pLevel);
+    bool relocated = false;
     ConstructorRecord placed;
-    if (configured && PalaceCombatMap(record->room->pRoom2->pLevel)) {
+    if (palace || (arrival && gArrival.Distance(record->x, record->y) -
+            RoguelikeProgression::entryClearance < (std::max)(0, record->extra))) {
         placed = *record;
-        if (!PlanPalaceSpawn(placed)) return nullptr;
+        if (!PlanPopulationSpawn(placed, palace, arrival ? &gArrival : nullptr)) return nullptr;
+        relocated = placed.x != record->x || placed.y != record->y;
         record = &placed;
     }
     const bool remap = configured && !nativeExtra && !selectedClassMatched;
     if (remap) record->classId = int(configured >> 16);
     UnitAny* unit = gNaturalConstructor(record);
+    if (arrival && Valid(unit) && Valid(unit->pPath)) {
+        ++gArrival.observed;
+        if (relocated) ++gArrival.relocated;
+        gArrival.closest = (std::min)(gArrival.closest,
+            gArrival.Distance(unit->pPath->xPos, unit->pPath->yPos));
+    }
     if (remap) {
         record->classId = originalClass;
         gRemappedClasses.fetch_add(1, std::memory_order_relaxed);
@@ -1089,7 +1131,7 @@ void Manage(UnitAny* unit, const ServerMonsters::Enemy& enemy) {
 }
 struct Tile { int x, y; };
 bool Reserve(Room1* room, int px, int py, size_t count, std::vector<Tile>& tiles,
-    int firstRadius = 3, int lastRadius = 16, int spacing = 3) {
+    int firstRadius = 3, int lastRadius = 16, int spacing = 3, const Arrival* entry = nullptr) {
     if (!Valid(room->Coll)) return false;
     const CollMap* map = room->Coll;
     const uint64_t cells = uint64_t(map->dwSizeGameX) * map->dwSizeGameY;
@@ -1097,6 +1139,8 @@ bool Reserve(Room1* room, int px, int py, size_t count, std::vector<Tile>& tiles
     PalaceFloor floor;
     const bool palace = PalaceCombatMap(room->pRoom2->pLevel);
     if (palace && !floor.Build(room)) return false;
+    if (entry) firstRadius = (std::max)(firstRadius,
+        RoguelikeProgression::entryClearance - entry->Distance(px, py));
     for (int radius = firstRadius; radius <= lastRadius && tiles.size() < count; ++radius) {
         for (int dy = -radius; dy <= radius && tiles.size() < count; ++dy) {
             for (int dx = -radius; dx <= radius && tiles.size() < count; ++dx) {
@@ -1112,6 +1156,7 @@ bool Reserve(Room1* room, int px, int py, size_t count, std::vector<Tile>& tiles
                         (map->pMapStart[size_t(my) * map->dwSizeGameX + size_t(mx)] & 0x3E01)) { free = false; break; }
                 }
                 if (!free) continue;
+                if (entry && entry->Distance(x, y) < RoguelikeProgression::entryClearance) continue;
                 if (palace && !floor.reachable[(y - map->dwPosGameY) * 40 +
                     (x - map->dwPosGameX)]) continue;
                 for (const Tile& reserved : tiles)
@@ -1143,18 +1188,18 @@ bool Reserve(Room1* room, int px, int py, size_t count, std::vector<Tile>& tiles
     return tiles.size() == count;
 }
 Room1* ReserveSpawnRoom(Room1* room, UnitAny* player, UnitAny* urn,
-    size_t count, std::vector<Tile>& tiles, bool bossGroup) {
+    size_t count, std::vector<Tile>& tiles, bool bossGroup, const Arrival* entry) {
     if (bossGroup) {
         // Reserve the whole group before constructing anyone. In cramped
         // rooms relax the distances, never the normal collision checks.
         for (int spacing : {14, 11, 8, 5}) {
             if (Reserve(room, player->pPath->xPos, player->pPath->yPos,
-                    count, tiles, spacing, 16, spacing)) return room;
+                    count, tiles, spacing, 16, spacing, entry)) return room;
             tiles.clear();
         }
     }
     if (!urn) return Reserve(room, player->pPath->xPos, player->pPath->yPos,
-        count, tiles) ? room : nullptr;
+        count, tiles, 3, 16, 3, entry) ? room : nullptr;
     if (!Valid(urn) || urn->dwType != UNIT_OBJECT || !Valid(urn->pObjectPath))
         return nullptr;
     Level* area = room->pRoom2->pLevel;
@@ -1183,6 +1228,9 @@ Room1* ReserveSpawnRoom(Room1* room, UnitAny* player, UnitAny* urn,
 }
 
 namespace ServerMonsters {
+void BeginArrival(void* game, DWORD level, int x, int y) {
+    gArrival = {game, level, x, y};
+}
 bool LateMonstersPending() {
     return gLatePending.load(std::memory_order_acquire);
 }
@@ -1832,6 +1880,10 @@ json Execute(void* game, UnitAny* serverPlayer, const Request& request) {
             {"mana", gGetter(serverPlayer, 8, 0) / 256.0},
             {"max_life", gGetter(serverPlayer, 7, 0) / 256.0},
             {"max_mana", gGetter(serverPlayer, 9, 0) / 256.0}};
+        if (game == gArrival.game && level == gArrival.level)
+            result["arrival_spawns"] = {{"x", gArrival.x}, {"y", gArrival.y},
+                {"observed", gArrival.observed}, {"relocated", gArrival.relocated},
+                {"minimum_distance", gArrival.observed ? json(gArrival.closest) : json(nullptr)}};
         // S13 D2Common ordinal 10334 writes the computed path count at Path+0x28.
         const Path* path = serverPlayer->pPath;
         result["player"]["path_result"] = {
@@ -1903,7 +1955,9 @@ json Execute(void* game, UnitAny* serverPlayer, const Request& request) {
         return Failure("invalid zone encounter roster or native rank");
     const int combatRunDepth = request.encounterLevel ?
         ServerSpawns::CombatRunDepth(game, static_cast<int>(level)) : 0;
-    EncounterConstruction constructing;
+    const bool arrival = request.encounterLevel && !request.urnPack &&
+        gArrival.game == game && gArrival.level == level;
+    EncounterConstruction constructing(arrival);
     sgptDataTable* table = Tables();
     if (!table) return Failure("live monster table unavailable");
     // S14 MonUMod: strong has no class exclusion or fPick gate. Use the
@@ -1948,7 +2002,7 @@ json Execute(void* game, UnitAny* serverPlayer, const Request& request) {
     Room1* const spawnRoom = request.planned ?
         ReservePlannedRoom(room, serverPlayer, request.planned->x, request.planned->y, tiles) :
         ReserveSpawnRoom(room, serverPlayer, request.urnPack ? request.urnPack->urn : nullptr,
-            total, tiles, request.bossEncounter && total > 1);
+            total, tiles, request.bossEncounter && total > 1, arrival ? &gArrival : nullptr);
     if (!spawnRoom) return Failure("insufficient nonoverlapping safe tiles in loaded server room");
     if (!PrepareManaged(game, total)) return Failure("controlled enemy registry capacity exhausted");
     if (!InstallModeHook(error)) return Failure(error);
@@ -2152,6 +2206,7 @@ void Clear() {
     std::lock_guard<std::mutex> lock(gManagedMutex);
     gManagedCount = 0;
     gManagedGame = nullptr;
+    gArrival = {};
     gNaturalGame.store(nullptr, std::memory_order_release);
     {
         std::lock_guard<std::mutex> lock(gNaturalSamplesMutex);

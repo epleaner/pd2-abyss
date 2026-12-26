@@ -9086,6 +9086,8 @@ json WarpToFreshLevel(void* game, UnitAny* player, int level) {
         x = landing.x;
         y = landing.y;
     }
+    // Population can run inside the transfer, before the player changes rooms.
+    ServerMonsters::BeginArrival(game, level, x, y);
     int accepted = 0;
     // E19C0 passes ECX as the low (X) word and EAX as the high (Y) word
     // to D2Common ordinal 10533; these are not conventional EAX=X, ECX=Y.
