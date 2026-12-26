@@ -15348,9 +15348,9 @@ void RequestRunAuraPulse() {
         runAuraCastState.store(sent ? RunAuraCastState::Sent :
             RunAuraCastState::Failed, std::memory_order_release);
     }
-    static DWORD nextAttempt = 0;
-    const DWORD now = GetTickCount();
-    if (static_cast<LONG>(now - nextAttempt) < 0) return;
+    static ULONGLONG nextAttempt = 0;
+    const auto now = GetTickCount64();
+    if (now < nextAttempt) return;
     nextAttempt = now + 100;
     BYTE packet[16] = {0x15, 1, 0};
     memcpy(packet + 3, "run aura", sizeof("run aura") - 1);
@@ -15460,9 +15460,9 @@ void RequestDepthMagicPulse() {
     if (ServerSpawns::TooltipRunDepth() &&
         !PortalArea(D2CLIENT_GetPlayerUnit(), area))
         depthSnapshot.store({}, std::memory_order_release);
-    static DWORD nextAttempt = 0;
-    const DWORD now = GetTickCount();
-    if (static_cast<LONG>(now - nextAttempt) < 0) return;
+    static ULONGLONG nextAttempt = 0;
+    const auto now = GetTickCount64();
+    if (now < nextAttempt) return;
     nextAttempt = now + 200;
     if (!depthMagicActive.load(std::memory_order_acquire) &&
         ServerSpawns::TooltipRunDepth()) {
@@ -15479,9 +15479,9 @@ void RequestDepthMagicPulse() {
     D2NET_SendPacket(sizeof(packet), 0, packet);
 }
 void QueueAutomaticEntrance() {
-    static DWORD nextAttempt = 0; // The server's Queued->Handled CAS is the acknowledgement.
-    const DWORD now = GetTickCount();
-    if (static_cast<LONG>(now - nextAttempt) < 0) return;
+    static ULONGLONG nextAttempt = 0; // The server's Queued->Handled CAS is the acknowledgement.
+    const auto now = GetTickCount64();
+    if (now < nextAttempt) return;
     auto expected = AutoEntrance::Waiting;
     if (!autoEntrance.compare_exchange_strong(expected, AutoEntrance::Queued) &&
         expected != AutoEntrance::Queued) return;
@@ -15544,9 +15544,9 @@ void PlayAbyssEntryVoice() {
     }
 }
 void RequestServerSettlement() {
-    static DWORD nextAttempt = 0;
-    const DWORD now = GetTickCount();
-    if (static_cast<LONG>(now - nextAttempt) < 0) return;
+    static ULONGLONG nextAttempt = 0;
+    const auto now = GetTickCount64();
+    if (now < nextAttempt) return;
     nextAttempt = now + 500;
     BYTE packet[16] = {0x15, 1, 0};
     memcpy(packet + 3, "run settle", 10);
