@@ -327,9 +327,9 @@ bool ResetBaseAttributes(void* game, UnitAny* player, const CharStatsTxt& cls,
     using Setter = void (__stdcall*)(UnitAny*, DWORD, int, WORD);
     auto setStat = reinterpret_cast<Setter>(GetProcAddress(common, MAKEINTRESOURCEA(10887)));
     if (!setStat) return false;
-    const DWORD stats[] = {STAT_STRENGTH, STAT_DEXTERITY, STAT_VITALITY, STAT_ENERGY};
-    const int values[] = {cls.bStr, cls.bDex, cls.bVita, cls.bEne};
-    for (size_t i = 0; i < 4; ++i) {
+    const DWORD stats[] = {STAT_STRENGTH, STAT_DEXTERITY, STAT_VITALITY, STAT_ENERGY, STAT_GOLDBANK};
+    const int values[] = {cls.bStr, cls.bDex, cls.bVita, cls.bEne, 0};
+    for (size_t i = 0; i < _countof(stats); ++i) {
         setStat(player, stats[i], values[i], 0);
         if (D2COMMON_GetBaseStatSigned(player, stats[i], 0) != values[i]) return false;
         NotifyStatUpdate(game, player, stats[i], server);

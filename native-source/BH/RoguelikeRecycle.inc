@@ -116,6 +116,8 @@ Action ObjectAction(int source, UnitAny* unit) {
     if (source == 168 && klass >= 589 && klass <= 592) return Action::Remove;
     const auto& chests = runChestIds[source];
     const auto& shrines = runShrineIds[source];
+    if (kind == Kind::Shrine && klass == kSanctuaryStashClass)
+        return id && id == runStashIds[source] ? Action::Remove : Action::Reject;
     if (klass == 397 && (kind == Kind::Chest || kind == Kind::Shrine))
         return id && std::find(chests.begin(), chests.end(), id) != chests.end() ?
             Action::Remove : Action::Reject;

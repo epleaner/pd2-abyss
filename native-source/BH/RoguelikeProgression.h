@@ -10,7 +10,7 @@ namespace RoguelikeSummitGeometry { struct EventPreset; }
 
 namespace RoguelikeProgression {
 // Game subtiles, using the same square rings as encounter placement.
-inline constexpr int entryClearance = 6;
+inline constexpr int entryClearance = 10;
 struct VanillaArea {
     unsigned id = 0;
     unsigned selections = 0;

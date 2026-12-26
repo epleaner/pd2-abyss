@@ -193,6 +193,7 @@ bool StashObject(UnitAny* object, UnitAny* player) {
         player->pPath->pRoom1->pRoom2->pLevel->dwLevelNo) return false;
     ObjectTxt* text = D2COMMON_GetObjectText(object->dwTxtFileNo);
     if (!text) return false;
+    if (object->dwTxtFileNo == 267) return text->nOperateFn == 32;
     if (StashName(text->szName, sizeof(text->szName))) return true;
     const wchar_t* name = text->wszName;
     for (size_t i = 0; i + 5 < sizeof(text->wszName) / sizeof(wchar_t) && name[i]; ++i) {
@@ -272,15 +273,15 @@ json OpenStash(const json& args) {
     if (!IsGameReady() || !ctx.inventory || !ctx.player->pPath ||
         !ctx.player->pPath->pRoom1 || !ctx.player->pPath->pRoom1->pRoom2 ||
         !ctx.player->pPath->pRoom1->pRoom2->pLevel)
-        return Failure("player town position unavailable");
-    if (!IsTown(ctx.player->pPath->pRoom1->pRoom2->pLevel->dwLevelNo))
-        return Failure("stash interaction requires a town");
+        return Failure("player position unavailable");
     if (D2CLIENT_GetUIState(UI_STASH)) return Failure("stash is already open");
     if (ctx.inventory->pCursorItem) return Failure("cursor is occupied");
     bool ambiguous = false;
     UnitAny* object = FindStash(ctx.player, id, explicitId, ambiguous);
     if (ambiguous) return Failure("multiple equally near stash objects; specify object_id");
     if (!object) return Failure("no validated stash object found; specify a live object_id");
+    if (object->dwTxtFileNo != 267 && !IsTown(ctx.player->pPath->pRoom1->pRoom2->pLevel->dwLevelNo))
+        return Failure("only a personal stash is supported outside town");
     const int dx = D2CLIENT_GetUnitX(object) - ctx.player->pPath->xPos;
     const int dy = D2CLIENT_GetUnitY(object) - ctx.player->pPath->yPos;
     if (dx < -6 || dx > 6 || dy < -6 || dy > 6)

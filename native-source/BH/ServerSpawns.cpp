@@ -446,6 +446,7 @@ unsigned runDamageComponent = 0;
 WORD runDamageNativeLevel = 0;
 bool runDamageMissile = false;
 std::array<std::array<DWORD, 6>, 255> runShrineIds{};
+std::array<DWORD, 255> runStashIds{};
 std::array<std::array<DWORD, 2>, 255> runClearRewardIds{};
 std::array<std::array<DWORD, RoguelikeLoot::kTreasureChests>, 255> runChestIds{};
 std::array<std::array<std::array<DWORD, RoguelikeLoot::kMaximumChestRewardIds>, RoguelikeLoot::kTreasureChests>, 255> runChestRewardIds{};
@@ -601,6 +602,56 @@ bool AttachAutomapOptions(BYTE* client) {
     afterOptionLabel = draw + 0x24;
     return DetourAttach(&originalPageSelection, reinterpret_cast<void*>(SelectOptionsPage)) == NO_ERROR &&
         DetourAttach(&originalOptionLabel, reinterpret_cast<void*>(DrawOptionLabel)) == NO_ERROR;
+}
+// S14 bank open and bank buttons check both rooms; grid insertion checks
+// the player room for page 4. No other action sees Sanctuary as a town.
+constexpr int kSanctuaryStashClass = 267; // S14 bank, OperateFn 32.
+UnitAny* FindServerObject(void* game, DWORD id, DWORD expectedClass);
+using RoomInTown = BOOL (__stdcall*)(Room1*);
+RoomInTown nativeRoomInTown = nullptr;
+struct BankCheck { const BYTE* caller; bool playerRoom; };
+std::array<BankCheck, 5> stashRoomChecks{};
+BOOL __stdcall SanctuaryBankRoom(Room1* room) {
+    const auto caller = _ReturnAddress();
+    for (const auto& check : stashRoomChecks) {
+        if (caller != check.caller) continue;
+        const int level = runStage.load(std::memory_order_acquire);
+        if (level <= 0 || level >= 255 || !runStashIds[level] || !runCleared[level] ||
+            zoneSlots[level].kind != Pending::ZoneKind::Shrine ||
+            !zoneGame || zoneGame != runGame.load() || !runPlayer || !room ||
+            !room->pRoom2 || !room->pRoom2->pLevel ||
+            room->pRoom2->pLevel->dwLevelNo != static_cast<DWORD>(level)) break;
+        UnitAny* bank = FindServerObject(zoneGame, runStashIds[level], kSanctuaryStashClass);
+        if (bank && room == D2COMMON_GetRoomFromUnit(check.playerRoom ? runPlayer : bank)) return TRUE;
+        break;
+    }
+    return nativeRoomInTown(room);
+}
+bool AttachSanctuaryBank(BYTE* game, HMODULE common) {
+    auto target = GetProcAddress(common, MAKEINTRESOURCEA(10057));
+    FARPROC imported = nullptr;
+    if (!target || !Readable(game + 0xF8544, sizeof(imported))) return false;
+    memcpy(&imported, game + 0xF8544, sizeof(imported));
+    // PD2 replaces packet 0x18. Its page-4 insert uses its own #10057 thunk.
+    const BYTE* pd = reinterpret_cast<const BYTE*>(GetModuleHandleA("ProjectDiablo.dll"));
+    if (imported != target || !pd) return false;
+    stashRoomChecks = {{
+        {game + 0x712B3, true}, {game + 0x712CA, false},
+        {game + 0x7185A, true}, {game + 0x71876, false},
+        {pd + 0x3946A0, true},
+    }};
+    for (const auto& check : stashRoomChecks) {
+        const BYTE* call = check.caller - 5;
+        int32_t delta;
+        if (!Readable(call, 7) || call[0] != 0xE8 || call[5] != 0x85 || call[6] != 0xC0)
+            return false;
+        memcpy(&delta, call + 1, sizeof(delta));
+        const BYTE* thunk = check.caller == pd + 0x3946A0 ? pd + 0x30A7D0 : game + 0xA808;
+        if (delta != thunk - check.caller) return false;
+    }
+    nativeRoomInTown = reinterpret_cast<RoomInTown>(target);
+    return DetourAttach(reinterpret_cast<void**>(&nativeRoomInTown),
+        reinterpret_cast<void*>(SanctuaryBankRoom)) == NO_ERROR;
 }
 // PD2 S14 clears ten shrine lists on map entry. Leave the original lists and
 // expiry events alone for the run player; do not bypass the rest of map setup.
@@ -2090,6 +2141,7 @@ bool InstallChoiceNames(std::string& error) {
             reinterpret_cast<void*>(NaturalDropHook)) != NO_ERROR ||
         !AttachAutomapOptions(client) ||
         !AttachMapShrineClear() ||
+        !AttachSanctuaryBank(gameImage, common) ||
         !AttachArmoryRackOperators(gameImage) ||
         !AttachEvilUrnOperator(gameImage) ||
         !AttachImbueAltarOperator(gameImage) ||
@@ -7272,7 +7324,7 @@ bool PlanRunLayoutFrom(Room1* room, const RunTile& entry, unsigned actorCount,
         return true;
     layout.actorCount = actorCount;
     const bool playerSouth = entry.y >= minY + (maxY - minY) / 2;
-    const bool sanctuary = actorCount == 7;
+    const bool sanctuary = actorCount == 8;
     const int actorY = minY + (maxY - minY) *
         (forgeActors || sanctuary ? 2 : (playerSouth ? 1 : 3)) / 4;
     const int portalY = minY + (maxY - minY) * (playerSouth ? 3 : 1) / 4;
@@ -7280,7 +7332,7 @@ bool PlanRunLayoutFrom(Room1* room, const RunTile& entry, unsigned actorCount,
                             RunTile& output) {
         const bool sanctuaryActor = !portal && sanctuary;
         static constexpr RunTile sanctuaryOffsets[] = {
-            {2, 0}, {-2, 0}, {0, -7}, {7, -2}, {4, 6}, {-4, 6}, {-7, -2}
+            {2, 0}, {-2, 0}, {0, -7}, {7, -2}, {4, 6}, {-4, 6}, {-7, -2}, {-5, -6}
         };
         const int centerX = minX + (maxX - minX) / 2;
         const int anchorX = sanctuaryActor ? centerX + sanctuaryOffsets[index].x :
@@ -7949,7 +8001,7 @@ bool PlanSummitForgeLayout(Room1* room, UnitAny* player, int level,
 }
 
 bool PlanSanctuaryLayout(Room1* current, UnitAny* player, RunLayout& layout) {
-    if (PlanRunLayout(current, player, 7, layout, true)) return true;
+    if (PlanRunLayout(current, player, 8, layout, true)) return true;
     if (!player || !player->pPath || !Readable(current, sizeof(Room1)) ||
         !Readable(current->pRoom2, sizeof(Room2)) ||
         !Readable(current->pRoom2->pLevel, sizeof(Level))) return false;
@@ -7965,7 +8017,7 @@ bool PlanSanctuaryLayout(Room1* current, UnitAny* player, RunLayout& layout) {
         const unsigned ordinal = seen[index]++;
         if (attempts[index] >= 16 || (ordinal && ordinal % 24)) continue;
         ++attempts[index];
-        if (PlanRunLayoutFrom(floor.rooms[index].room, floor.Tile(cell), 7, layout, true) &&
+        if (PlanRunLayoutFrom(floor.rooms[index].room, floor.Tile(cell), 8, layout, true) &&
             ChoicePortalsAccessible(floor, entry, layout, check, checked)) return true;
     }
     return false;
@@ -8315,11 +8367,12 @@ bool FormatChoiceName(wchar_t (&text)[2048], const wchar_t* monsterName,
 }
 
 constexpr int kSanctuaryWellClass = 111;
-json CreateZoneShrine(void* game, Room1* room, int objectClass,
+json CreateSanctuaryObject(void* game, Room1* room, int objectClass,
     BYTE shrineType, const RunTile& tile) {
     const bool well = objectClass == kSanctuaryWellClass;
-    if ((!well && objectClass != 2) ||
-        (well ? shrineType != 0 : shrineType < 6 || shrineType > 15))
+    const bool stash = objectClass == kSanctuaryStashClass;
+    if ((!well && !stash && objectClass != 2) ||
+        (well || stash ? shrineType != 0 : shrineType < 6 || shrineType > 15))
         return Failure("unsupported sanctuary object");
     HMODULE server = GetModuleHandleA("D2Game.dll");
     const BYTE* factory = server ? reinterpret_cast<const BYTE*>(server) + 0xE1D90 : nullptr;
@@ -8353,11 +8406,11 @@ json CreateZoneShrine(void* game, Room1* room, int objectClass,
         object->pObjectPath->pRoom1 != room ||
         !Readable(object->pObjectData, sizeof(ObjectData)))
         return Failure("neutral shrine creation uncertain; inspect room before retry");
-    if (well) {
+    if (well || stash) {
         const ObjectTxt* text = object->pObjectData->pTxt;
-        if (!Readable(text, sizeof(ObjectTxt)) || text->nOperateFn != 22)
-            return Failure("native well operation unavailable");
-        return {{"ok", true}, {"status", "well_created"},
+        if (!Readable(text, sizeof(ObjectTxt)) || text->nOperateFn != (well ? 22 : 32))
+            return Failure("native sanctuary operation unavailable");
+        return {{"ok", true}, {"status", well ? "well_created" : "stash_created"},
             {"object_id", object->dwUnitId}, {"class_id", objectClass},
             {"x", x}, {"y", y}};
     }
@@ -8954,6 +9007,7 @@ void RetireEncounter(void* game, UnitAny* player, int source) {
     runBossUnit[source] = 0;
     runBossDefeats[source] = {};
     runShrineIds[source] = {};
+    runStashIds[source] = 0;
     runClearRewardIds[source] = {};
     runChestIds[source] = {};
     runChestRewardIds[source] = {};
@@ -9411,7 +9465,10 @@ void RecoverBossDeaths(void* game, int level) {
 }
 json CreateSanctuaryEvent(void* game, UnitAny* player, int level,
     const ZoneSlot& zone, const RunLayout& layout) {
-    json well = CreateZoneShrine(game, layout.portalRoom,
+    const auto room = [&](unsigned i) {
+        return layout.actorRooms[i] ? layout.actorRooms[i] : layout.portalRoom;
+    };
+    json well = CreateSanctuaryObject(game, room(0),
         kSanctuaryWellClass, 0, layout.actors[0]);
     if (!well.value("ok", false)) return well;
     json others = json::array();
@@ -9419,14 +9476,18 @@ json CreateSanctuaryEvent(void* game, UnitAny* player, int level,
         zone.secondOtherShrine : (zone.otherShrine == 6 ? 7 : 6);
     const BYTE types[] = {15, 14, 12, zone.otherShrine, second};
     for (unsigned index = 0; index < 5; ++index) {
-        json shrine = CreateZoneShrine(game, layout.portalRoom, 2, types[index],
+        json shrine = CreateSanctuaryObject(game, room(index + 2), 2, types[index],
             layout.actors[index + 2]);
         if (!shrine.value("ok", false)) return shrine;
         others.push_back(std::move(shrine));
     }
     json event = well;
+    json stash = CreateSanctuaryObject(game, room(7), kSanctuaryStashClass, 0, layout.actors[7]);
+    if (!stash.value("ok", false)) return stash;
+    runStashIds[level] = stash["object_id"].get<DWORD>();
+    event["stash"] = std::move(stash);
     if (!runChestSettled[level][0]) {
-        json chest = CreateZoneChest(game, player, layout.actors[1], layout.portalRoom);
+        json chest = CreateZoneChest(game, player, layout.actors[1], room(1));
         if (!chest.value("ok", false)) return chest;
         runChestIds[level][0] = chest["object_id"].get<DWORD>();
         event["chest"] = std::move(chest);
@@ -9590,8 +9651,9 @@ bool PlanNonCombatLayout(UnitAny* player, int level, const ZoneSlot& zone, RunLa
     case Kind::Merchant: return PlanRunLayout(room, player, 4, layout, false);
     case Kind::Shrine:
         if (zone.smallPreset)
-            return PlanSummitContainers(room, player, level, layout, 7, [](unsigned i, int step) {
+            return PlanSummitContainers(room, player, level, layout, 8, [](unsigned i, int step) {
                 if (i < 2) return RunTile{i ? -2 : 2, i ? 2 : -2};
+                if (i == 7) return RunTile{step + 3, -step - 1};
                 const auto tile = RoguelikeSummitGeometry::kContainerRings[4 - step][i - 2];
                 return RunTile{tile.x, tile.y};
             });
@@ -11614,6 +11676,7 @@ json ArmRun(void* game, UnitAny* player, const Pending& request) {
     runMissileDamageSample = {};
     runDamageNativeLevel = 0;
     runShrineIds.fill({});
+    runStashIds.fill(0);
     runClearRewardIds.fill({});
     lastGoldRoll = {};
     naturalEquipmentCalls = naturalEquipmentForced = naturalEquipmentRejected = 0;
@@ -15817,6 +15880,7 @@ void RestoreRoguelikeZones(bool saveSnapshot) {
     runBossUnit.fill(0);
     runBossDefeats.fill({});
     runShrineIds.fill({});
+    runStashIds.fill(0);
     runClearRewardIds.fill({});
     lastGoldRoll = {};
     naturalEquipmentCalls = naturalEquipmentForced = naturalEquipmentRejected = 0;
@@ -15904,7 +15968,6 @@ bool BindDeathItems(DeathBindings& bound, std::string& error) {
 struct DeathItem { UnitAny* owner; UnitAny* item; };
 struct DeathPlan {
     std::vector<DeathItem> items;
-    std::vector<UnitAny*> stash;
     std::vector<UnitAny*> seen;
 };
 bool InspectSocketTree(UnitAny* item, Inventory* parent, DeathPlan& plan,
@@ -15957,19 +16020,11 @@ bool InspectOwnedDeathItems(UnitAny* owner, UnitAny* player,
             return false;
         }
         const ItemData* data = current->pItemData;
-        if (!cursor && owner == player &&
-            current->dwMode == ITEM_MODE_INV_STASH_CUBE_STORE &&
-            data->NodePage == NODEPAGE_STORAGE &&
-            data->ItemLocation == STORAGE_STASH) {
-            if (!InspectSocketTree(current, inventory, plan, 0, error))
-                return false;
-            plan.stash.push_back(current);
-            return true;
-        }
         const bool storage = current->dwMode == ITEM_MODE_INV_STASH_CUBE_STORE &&
             data->NodePage == NODEPAGE_STORAGE &&
             (data->ItemLocation == STORAGE_INVENTORY ||
-             data->ItemLocation == STORAGE_CUBE);
+             data->ItemLocation == STORAGE_CUBE ||
+             (!cursor && owner == player && data->ItemLocation == STORAGE_STASH));
         // S14 D2Common +0x21ACD assigns body grid slots 11/12 node 4,
         // distinct from both active equipment (3) and the stash storage ID (4).
         constexpr unsigned secondaryNode = 4;
@@ -15999,7 +16054,7 @@ bool InspectOwnedDeathItems(UnitAny* owner, UnitAny* player,
     UnitAny* previous = nullptr;
     for (UnitAny* current = D2COMMON_GetItemFromInventory(inventory); current;
          current = D2COMMON_GetNextItemFromInventory(current)) {
-        if (plan.items.size() + plan.stash.size() >= 4096 ||
+        if (plan.items.size() >= 4096 ||
             !item(current, false)) return false;
         if (current->pItemData->pPrevInvItem != previous ||
             (!previous && inventory->pFirstItem != current)) {
@@ -16107,8 +16162,8 @@ bool WipeDeathItems(const DeathBindings& bound, void* game, UnitAny* player,
     }
     DeathPlan after;
     if (!PlanDeathItems(bound, game, player, after, error) ||
-        !after.items.empty() || after.stash != plan.stash) {
-        if (error.empty()) error = "death inventory not empty or stash changed";
+        !after.items.empty()) {
+        if (error.empty()) error = "death inventory or personal stash not empty";
         return false;
     }
     return true;

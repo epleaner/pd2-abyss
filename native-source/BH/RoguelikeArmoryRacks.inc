@@ -44,12 +44,13 @@ bool PlanSummitContainers(Room1* current, UnitAny* player, int level, RunLayout&
         return free[cell] == 2 ? target.room : nullptr;
     };
     layout.actorCount = count + (guard != nullptr);
+    const bool fallen = zone.kind == Pending::ZoneKind::TreasureFallen;
     auto tryShape = [&](int midX, int midY, int step) {
         for (unsigned i = 0; i < count; ++i) {
             const RunTile delta = offset(i, step);
             const RunTile tile{midX + delta.x, midY + delta.y};
-            if (zone.kind == Pending::ZoneKind::TreasureFallen &&
-                RunTileDistance(entry, tile) < RoguelikeProgression::entryClearance) return false;
+            if (fallen && RunTileDistance(entry, tile) < RoguelikeProgression::entryClearance)
+                return false;
             Room1* room = containerRoom(tile);
             if (!room) return false;
             layout.actors[i] = tile;
@@ -77,7 +78,10 @@ bool PlanSummitContainers(Room1* current, UnitAny* player, int level, RunLayout&
     const int maxStep = zone.preset == &RoguelikeSummitGeometry::kPalace ? 3 : 4;
     const bool ring = count == RoguelikeSummitGeometry::ContainerRing{}.size() && !guard;
     for (int step = maxStep; step >= (ring ? 2 : 3); --step) {
-        for (int radius = guard ? 3 : 0; radius <= (guard ? 6 : 12); ++radius) {
+        // The Fallen formation extends two steps on either side of its center.
+        const int lastRadius = fallen ? RoguelikeProgression::entryClearance + 2 * step :
+            (guard ? 6 : 12);
+        for (int radius = guard ? 3 : 0; radius <= lastRadius; ++radius) {
             for (int dy = -radius; dy <= radius; ++dy) {
                 for (int dx = -radius; dx <= radius; ++dx) {
                     if ((std::max)(std::abs(dx), std::abs(dy)) == radius &&
