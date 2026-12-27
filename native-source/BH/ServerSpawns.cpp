@@ -3210,6 +3210,12 @@ int NamedRewardDepth(int itemLevel) {
     return area > 0 && area < 255 && zoneSlots[area].depth > 0 ?
         zoneSlots[area].depth : itemLevel;
 }
+bool RewardQuiver(const D2ItemDataTbl& bases, const sgptDataTable& records,
+    int index, const ItemsTxt& base) {
+    if (index < bases.nWeaponsTxtRecordCount + bases.nArmorTxtRecordCount) return false;
+    const std::string_view type(records.pItemsTypeTxt[base.nType].szCode, 4);
+    return type == "bowq" || type == "xboq";
+}
 struct NamedRewardPool {
     Pending& reward;
     std::minstd_rand& random;
@@ -3229,9 +3235,7 @@ struct NamedRewardPool {
         const std::string_view type(records.pItemsTypeTxt[base.nType].szCode, 4);
         if (index < bases.nWeaponsTxtRecordCount)
             return type == "tkni" || type == "taxe" || type == "jave" || type == "ajav";
-        // Quivers are equippable but live in Misc, not Weapons or Armor.
-        return index >= bases.nWeaponsTxtRecordCount + bases.nArmorTxtRecordCount &&
-            (type == "bowq" || type == "xboq");
+        return RewardQuiver(bases, records, index, base);
     }
 
     // RewardTables authenticated both ranges. Match all four bytes: PD2
@@ -3372,7 +3376,7 @@ struct RareBasePool {
 void SelectOrdinaryRewardBases(Pending& reward, const D2ItemDataTbl* bases,
     const sgptDataTable* records, int itemLevel, int playerLevel,
     bool starter, int sockets, RoguelikeLoot::BaseKind kind,
-    int charmSize, std::minstd_rand& random, unsigned& eligible) {
+    int charmSize, std::minstd_rand& random, unsigned& eligible, bool combatEquipment = false) {
     const int preferredFloor = RoguelikeLoot::RewardBaseLevelFloor(
         itemLevel, 99, kind == RoguelikeLoot::BaseKind::Equipment, starter);
     std::optional<RareBasePool> rare;
@@ -3385,15 +3389,23 @@ void SelectOrdinaryRewardBases(Pending& reward, const D2ItemDataTbl* bases,
     unsigned preferredEligible = 0;
     for (int base = 0; base < bases->nItemsTxtRecordCount; ++base) {
         const ItemsTxt& row = bases->pItemsTxt[base];
-        if (row.nType >= records->dwItemsTypeRecs ||
-            !RewardBaseRowEligible(row, itemLevel, playerLevel, starter, kind) ||
-            !RewardBaseEligible(*bases, row, base, starter, sockets, kind, charmSize))
+        if (row.nType >= records->dwItemsTypeRecs) continue;
+        const bool quiver = combatEquipment && row.bstackable &&
+            RewardQuiver(*bases, *records, base, row);
+        if (!RewardBaseRowEligible(row, itemLevel, playerLevel, starter, kind, quiver)) continue;
+        if (quiver) {
+            // S14 quivers stop at level 45. Keep one entry per family
+            // between upgrades and after the equipment floor passes 45.
+            const DWORD tier = itemLevel >= 45 ? row.dwultracode :
+                itemLevel >= 25 ? row.dwubercode : row.dwnormcode;
+            if (row.dwcode != tier) continue;
+        } else if (!RewardBaseEligible(*bases, row, base, starter, sockets, kind, charmSize))
             continue;
         const unsigned maximum = sockets ? MaximumNativeSockets(bases, records, base, itemLevel) : 0;
         if (maximum < static_cast<unsigned>(sockets) ||
             !RewardQualityAllowed(bases, records, base, reward.quality))
             continue;
-        const int baseLevel = row.blevel;
+        const int baseLevel = quiver ? preferredFloor : row.blevel;
         if (rare) {
             // All preferred levels tie; otherwise only the highest level wins.
             rare->Consider(base, row.nType, (std::min)(baseLevel, preferredFloor), random);
@@ -3424,7 +3436,8 @@ bool SelectReward(Pending& reward, int itemLevel, int playerLevel, bool starter,
     RoguelikeLoot::BaseKind kind = RoguelikeLoot::BaseKind::Equipment,
     int charmSize = 0, int* maximumSockets = nullptr,
     const int* excludedUniqueIds = nullptr, unsigned excludedUniqueCount = 0,
-    RoguelikeLoot::NamedRewardSource source = RoguelikeLoot::NamedRewardSource::Other) {
+    RoguelikeLoot::NamedRewardSource source = RoguelikeLoot::NamedRewardSource::Other,
+    bool combatEquipment = false) {
     D2ItemDataTbl* bases = nullptr;
     sgptDataTable* records = nullptr;
     if (!RewardLevelsValid(itemLevel, playerLevel) || !RewardTables(bases, records))
@@ -3444,7 +3457,7 @@ bool SelectReward(Pending& reward, int itemLevel, int playerLevel, bool starter,
             reward.quality = quality;
             reward.baseId = -1;
             SelectOrdinaryRewardBases(reward, bases, records, itemLevel,
-                playerLevel, starter, sockets, kind, charmSize, random, eligible);
+                playerLevel, starter, sockets, kind, charmSize, random, eligible, combatEquipment);
             if (eligible) break;
         }
     }
@@ -4012,7 +4025,7 @@ json DropForgeToken(void* game, UnitAny* player, unsigned effect,
     dropped["code"] = std::string(code, 3);
     return dropped;
 }
-bool PrepareUniqueRewardStack(UnitAny* item) {
+bool PrepareRewardStack(UnitAny* item) {
     const ItemsTxt* base = D2COMMON_GetItemText(item->dwTxtFileNo);
     if (!Readable(base, sizeof(*base))) return false;
     if (!base->bstackable) return true;
@@ -4050,10 +4063,12 @@ json DropRunReward(void* game, UnitAny* player, int itemLevel, int playerLevel,
     // The corruption diagnostic and Treasure rolls have no monster anchor.
     const auto source = dedicatedReward ? NamedRewardSource::Dedicated :
         corrupt && dropper ? NamedRewardSource::PremiumBoss : NamedRewardSource::Other;
+    const bool combatEquipment = dropper && !socketed && !corrupt && !dedicatedReward &&
+        baseKind == RoguelikeLoot::BaseKind::Equipment;
     if (!SelectReward(reward, itemLevel, playerLevel, starter, entropy,
             socketed ? kMinimumRewardSockets : 0,
             baseKind, charmSize, &maximumSockets,
-            excludedUniqueIds, excludedUniqueCount, source))
+            excludedUniqueIds, excludedUniqueCount, source, combatEquipment))
         return Failure("no compiled level-eligible reward base and quality");
     if (!RetainCombatItem(combatRandom))
         return {{"ok", true}, {"omitted", true}};
@@ -4092,8 +4107,13 @@ json DropRunReward(void* game, UnitAny* player, int itemLevel, int playerLevel,
          item->pItemData->dwQuality != static_cast<DWORD>(quality) ||
          item->pItemData->dwFileIndex != static_cast<DWORD>(
              quality == 7 ? reward.uniqueId : reward.setId) ||
-         (quality == 7 && !PrepareUniqueRewardStack(item)))) {
+         (quality == 7 && !PrepareRewardStack(item)))) {
         json failure = Failure("named reward constructor changed level, quality, identity or stack");
+        failure["cleanup_uncertain"] = !RemoveRolledItem(game, player, item);
+        return failure;
+    }
+    if (combatEquipment && !PrepareRewardStack(item)) {
+        json failure = Failure("equipment reward has no valid stack quantity");
         failure["cleanup_uncertain"] = !RemoveRolledItem(game, player, item);
         return failure;
     }
