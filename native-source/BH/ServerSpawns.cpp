@@ -3232,9 +3232,8 @@ struct NamedRewardPool {
     std::uint64_t totalWeight = 0;
 
     bool StackableEquipment(int index, const ItemsTxt& base) const {
-        const std::string_view type(records.pItemsTypeTxt[base.nType].szCode, 4);
         if (index < bases.nWeaponsTxtRecordCount)
-            return type == "tkni" || type == "taxe" || type == "jave" || type == "ajav";
+            return RoguelikeLoot::ThrowingWeapon({records.pItemsTypeTxt[base.nType].szCode, 4});
         return RewardQuiver(bases, records, index, base);
     }
 
@@ -3390,9 +3389,11 @@ void SelectOrdinaryRewardBases(Pending& reward, const D2ItemDataTbl* bases,
     for (int base = 0; base < bases->nItemsTxtRecordCount; ++base) {
         const ItemsTxt& row = bases->pItemsTxt[base];
         if (row.nType >= records->dwItemsTypeRecs) continue;
-        const bool quiver = combatEquipment && row.bstackable &&
-            RewardQuiver(*bases, *records, base, row);
-        if (!RewardBaseRowEligible(row, itemLevel, playerLevel, starter, kind, quiver)) continue;
+        const bool stack = combatEquipment && row.bstackable;
+        const bool quiver = stack && RewardQuiver(*bases, *records, base, row);
+        const bool throwing = stack && base < bases->nWeaponsTxtRecordCount &&
+            RoguelikeLoot::ThrowingWeapon({records->pItemsTypeTxt[row.nType].szCode, 4});
+        if (!RewardBaseRowEligible(row, itemLevel, playerLevel, starter, kind, quiver || throwing)) continue;
         if (quiver) {
             // S14 quivers stop at level 45. Keep one entry per family
             // between upgrades and after the equipment floor passes 45.
@@ -3405,7 +3406,10 @@ void SelectOrdinaryRewardBases(Pending& reward, const D2ItemDataTbl* bases,
         if (maximum < static_cast<unsigned>(sockets) ||
             !RewardQualityAllowed(bases, records, base, reward.quality))
             continue;
-        const int baseLevel = quiver ? preferredFloor : row.blevel;
+        // Some throwing lines end below the late-game floor (Matriarchal
+        // Javelin is level 65). Keep their elite bases in the pool.
+        const bool finalTier = throwing && row.dwcode == row.dwultracode;
+        const int baseLevel = quiver || finalTier ? preferredFloor : row.blevel;
         if (rare) {
             // All preferred levels tie; otherwise only the highest level wins.
             rare->Consider(base, row.nType, (std::min)(baseLevel, preferredFloor), random);

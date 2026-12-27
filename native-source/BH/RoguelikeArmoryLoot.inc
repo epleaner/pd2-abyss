@@ -41,11 +41,12 @@ int ArmoryChooseBase(const D2ItemDataTbl& bases, const sgptDataTable& records,
         if (depth >= 50 && base.dwcode != base.dwultracode &&
             (depth >= 90 || base.dwcode != base.dwubercode)) continue;
         if (!RewardQualityAllowed(&bases, &records, i, 6)) continue;
-        const auto required = records.pItemsTypeTxt[base.nType].nClass;
-        const bool matching = required == playerClass;
-        if (!matching && (required != 0xff || foundClass)) continue;
+        const auto& type = records.pItemsTypeTxt[base.nType];
+        const bool matching = type.nClass == playerClass;
+        if (!matching && (type.nClass != 0xff || foundClass)) continue;
+        const bool throwing = weapon && base.bstackable && RoguelikeLoot::ThrowingWeapon({type.szCode, 4});
         if (!RewardBaseRowEligible(base, level, characterLevel, false,
-                RoguelikeLoot::BaseKind::Equipment, matching)) continue;
+                RoguelikeLoot::BaseKind::Equipment, throwing)) continue;
         // Roll once on the first eligible match. On a miss keep the ordinary
         // reservoir, including both universal and matching bases.
         if (firstRare && matching) {
@@ -267,6 +268,7 @@ bool DropArmoryRackItem(void* game, UnitAny* player, UnitAny* rack, bool weapon,
     WssCorruptionSelection corruption{};
     std::string error;
     if (!ArmoryGroundBaseMatches(game, item, drop, baseId, level) ||
+        (bases->pItemsTxt[baseId].bstackable && !PrepareRewardStack(item)) ||
         !ArmoryMakeRare(roller, item, receipt ? &audit : nullptr, depth, random, true) ||
         item->pItemData->dwQuality != 6 ||
         (depth >= 130 && (!ApplyWssCorruption(game, item, random(), corruption, error) ||

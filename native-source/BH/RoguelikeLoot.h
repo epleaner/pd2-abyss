@@ -560,6 +560,9 @@ constexpr int RewardQualityAttempt(int requested, unsigned attempt,
     return attempt == 1 ? 4 : attempt == 2 ? 2 : -1;
 }
 enum class BaseKind : std::uint8_t { Equipment, Jewelry, Charm, Jewel };
+constexpr bool ThrowingWeapon(std::string_view type) noexcept {
+    return type == "tkni" || type == "taxe" || type == "jave" || type == "ajav";
+}
 
 constexpr int AccessoryQuality(BaseKind kind, int level, unsigned roll, int magicFind,
     int absoluteDepth = 0) noexcept {
