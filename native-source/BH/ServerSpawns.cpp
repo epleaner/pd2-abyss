@@ -185,7 +185,8 @@ bool ImmediateThreeChoices(Pending::ZoneKind kind) {
         kind == Pending::ZoneKind::TreasureFallen;
 }
 bool RequiresThreeExits(Pending::ZoneKind kind) {
-    return kind == Pending::ZoneKind::Merchant || ImmediateThreeChoices(kind);
+    return kind == Pending::ZoneKind::Merchant || kind == Pending::ZoneKind::Forge ||
+        ImmediateThreeChoices(kind);
 }
 bool SummitHunt(Pending::ZoneKind kind) {
     return kind == Pending::ZoneKind::Malus || kind == Pending::ZoneKind::TreasureFallen;
@@ -295,6 +296,7 @@ struct ZoneSlot {
     json fortifiedPack; // Server identities at construction, not snapshot state.
     json encounter;
     bool replayCombat = false, killedHostile = false;
+    unsigned suppressedHatchlings = 0;
     json invaders;
     RoguelikeUberSources::Invaders sourceInvaders;
     int uberTier = 0;
@@ -1431,6 +1433,13 @@ UnitAny* __fastcall EventPortalHook(void* game, UnitAny* source, int x, int y,
 }
 Create originalNaturalDrop = nullptr;
 UnitAny* __stdcall NaturalDropHook(void* game, Drop* drop, int flags);
+// Nest (srvdofunc 91) marks its summons only after construction. The same
+// four bird classes also occur as ordinary and supplemental pack members.
+bool NestHatchling(const UnitAny* unit) {
+    constexpr unsigned flags = UNITFLAG_NO_TREASURE | UNITFLAG_NO_EXPERIENCE;
+    return unit->dwTxtFileNo >= 15 && unit->dwTxtFileNo <= 18 &&
+        (unit->dwFlags & flags) == flags;
+}
 bool SuppressTreasureFallenDrop(void* game, Drop* drop);
 void* originalMarketCaption = nullptr;
 void* marketCaptionContinue = nullptr;
@@ -3717,7 +3726,7 @@ UnitAny* RollNaturalDrop(void* game, Drop* drop, int flags, const ItemsTxt* base
     if (!monsterDrop || zoneSlots[area].kind == Pending::ZoneKind::EvilUrns)
         return originalNaturalDrop(game, drop, flags);
     if (area == 20 && runRootLevel == 20) return nullptr;
-    if (zoneSlots[area].replayCombat) return nullptr;
+    if (zoneSlots[area].replayCombat || NestHatchling(drop->unit)) return nullptr;
     // The engine rolls a second treasure class independently of OnNaturalKill.
     // Never let it bypass the focus, rune weights or scripted trophy selector.
     if (!base || base->bunique || drop->quality == 5 || drop->quality == 7 ||
@@ -5045,6 +5054,7 @@ json InspectLevels(void* game, UnitAny* player, const Pending& request) {
             {"cleared", source < 255 && runCleared[source]},
             {"population_ready", source < 255 && runPopulationReady[source]},
             {"loot_scale_bp", source < 255 ? zoneSlots[source].lootScaleBP : 0},
+            {"suppressed_hatchlings", source < 255 ? zoneSlots[source].suppressedHatchlings : 0},
             {"fortified_pack", source < 255 ? zoneSlots[source].fortifiedPack : json(nullptr)},
             {"encounter", source < 255 ? runEncounters[source] : 0},
             {"invaders", source < 255 ? zoneSlots[source].invaders : json(nullptr)},
@@ -6249,7 +6259,7 @@ bool ForgeAwardResolved(UnitAny* player, unsigned effect,
 }
 bool ReconcileForgeAward(void* game, UnitAny* player, ZoneSlot& zone,
     std::string& error) {
-    if (!RoguelikeProgression::ForgeChoiceReopensPortals(
+    if (!RoguelikeProgression::ForgeChoiceCommitted(
             zone.forgeSelection, zone.forgeTokenDropped) ||
         static_cast<unsigned>(zone.forgeSelection) >=
             RoguelikeProgression::forgeEffectCount ||
@@ -6308,32 +6318,15 @@ bool ReconcileForgeAward(void* game, UnitAny* player, ZoneSlot& zone,
 
 
 bool PrepareForgeOffer(UnitAny* player, std::minstd_rand& random,
-    Pending::Zone& zone, std::string& error) {
+    ZoneSlot& zone, std::string& error) {
     std::array<bool, RoguelikeProgression::forgeEffectCount> excluded{};
     if (!ForgeEligibleEffects(player, excluded, error)) return false;
+    // The player may finish the Tome after this portal was rolled. In that
+    // case the Summit still has its three exits, just no unearned reward.
     std::array<RoguelikeProgression::ForgeEffect, 3> selected{};
-    const unsigned count = RoguelikeProgression::SelectForgeEffects(
-        excluded, random, selected);
-    if (!count) {
-        error = "no eligible Tome upgrades remain";
-        return false;
-    }
-    zone.kind = Pending::ZoneKind::Forge;
-    zone.classId = 5;
-    zone.density = 0;
-    zone.densityBaseline = 0;
-    zone.magicFind = 0;
-    zone.monsterClasses.fill(0);
-    zone.monsterClassCount = 0;
-    zone.affixes = {};
-    zone.forgeEffects.fill(0);
-    zone.forgeObjectIds.fill(0);
-    zone.forgeCount = count;
-    zone.forgeSelection = -1;
-    zone.forgeTokenDropped = false;
-    for (unsigned index = 0; index < count; ++index)
+    zone.forgeCount = RoguelikeProgression::SelectForgeEffects(excluded, random, selected);
+    for (unsigned index = 0; index < zone.forgeCount; ++index)
         zone.forgeEffects[index] = static_cast<std::uint8_t>(selected[index]);
-    error.clear();
     return true;
 }
 
@@ -7772,7 +7765,8 @@ bool PrepareSummitRooms(Act* act, int level, Level* area, ZoneSlot& zone,
             goto rollback;
         }
     }
-    for (const auto& tile : RoguelikeSummitGeometry::Triangle(authored)) {
+    for (const auto& tile : zone.kind == Pending::ZoneKind::Forge ? RoguelikeSummitGeometry::ForgeAltars(authored) :
+            RoguelikeSummitGeometry::Triangle(authored)) {
         Room1* actorRoom = nullptr;
         if (!AcquireSummitRoom(act, level, area,
                 tile.x / RoguelikeSummitGeometry::kSubtilesPerTile,
@@ -7780,7 +7774,8 @@ bool PrepareSummitRooms(Act* act, int level, Level* area, ZoneSlot& zone,
                 zone, actorRoom, error))
             goto rollback;
     }
-    for (const auto& tile : RoguelikeSummitGeometry::PortalTriangle(authored, zone.preset, zone.smallPreset)) {
+    for (const auto& tile : zone.kind == Pending::ZoneKind::Forge ? RoguelikeSummitGeometry::ForgeExits(authored) :
+            RoguelikeSummitGeometry::PortalTriangle(authored, zone.preset, zone.smallPreset)) {
         Room1* portalRoom = nullptr;
         if (!AcquireSummitRoom(act, level, area,
                 tile.x / RoguelikeSummitGeometry::kSubtilesPerTile,
@@ -7999,14 +7994,17 @@ bool PlanSummitForgeLayout(Room1* room, UnitAny* player, int level,
     layout = {};
     layout.portalRoom = room;
     layout.actorCount = actorCount;
-    const auto triangle = actorCount ? RoguelikeSummitGeometry::Triangle(center) :
+    const auto altars = RoguelikeSummitGeometry::ForgeAltars(center);
+    const auto exits = zoneSlots[level].kind == Pending::ZoneKind::Forge ?
+        RoguelikeSummitGeometry::ForgeExits(center) :
         RoguelikeSummitGeometry::PortalTriangle(center, zoneSlots[level].preset, zoneSlots[level].smallPreset);
-    const unsigned count = actorCount ? actorCount : static_cast<unsigned>(triangle.size());
-    for (unsigned index = 0; index < count; ++index) {
-        const auto ideal = triangle[index];
+    for (unsigned i = 0; i < actorCount + exits.size(); ++i) {
+        const bool altar = i < actorCount;
+        const unsigned index = altar ? i : i - actorCount;
+        const auto ideal = altar ? altars[index] : exits[index];
         bool placed = false;
-        // Prefer the reflected vertex; allow a small nudge for room-edge clearance.
-        const int radius = actorCount ? 0 : 3;
+        // Keep lecterns fixed; allow a small exit nudge for room-edge clearance.
+        const int radius = altar ? 0 : 3;
         for (int distance = 0; distance <= radius && !placed; ++distance) {
             for (int dy = -distance; dy <= distance && !placed; ++dy) {
                 const int dx = distance - std::abs(dy);
@@ -8026,7 +8024,7 @@ bool PlanSummitForgeLayout(Room1* room, UnitAny* player, int level,
                     }
                     if (!leased || !RunTileFree(target.room, target.map, tile.x, tile.y))
                         continue;
-                    if (actorCount) {
+                    if (altar) {
                         layout.actors[index] = tile;
                         layout.actorRooms[index] = target.room;
                     } else {
@@ -8382,6 +8380,7 @@ bool FormatChoiceName(wchar_t (&text)[2048], const wchar_t* monsterName,
         request.kind = RoguelikePortalLabels::Kind::Forge;
     } else if (BossZone(zone.kind)) {
         request.kind = RoguelikePortalLabels::Kind::Boss;
+        request.bossClassId = zone.classId;
         request.uber = UberOffer(zone);
     } else {
         request.kind = RoguelikePortalLabels::Kind::Monster;
@@ -9644,9 +9643,9 @@ bool RefreshMarketInventory(void* game, const std::array<int, 4>& classes) {
 
 json CreateForgeEvent(void* game, UnitAny* player, int level,
     ZoneSlot& zone, const RunLayout& layout) {
-    if (!zone.forgeCount || zone.forgeCount > 3) {
+    if (zone.forgeCount > 3) {
         runEncounters[level] = 3;
-        runError = "Forge outcome set is empty or oversized";
+        runError = "Forge outcome set is oversized";
         return Failure(runError);
     }
     if (zone.forgeSelection >= 0) {
@@ -9683,14 +9682,8 @@ json CreateForgeEvent(void* game, UnitAny* player, int level,
 
 bool OfferNonCombatExits(void* game, int level, const ZoneSlot& zone,
     const RunLayout& layout) {
-    const bool forge = zone.kind == Pending::ZoneKind::Forge;
-    if (forge) {
-        if (!RoguelikeProgression::ForgeChoiceReopensPortals(
-                zone.forgeSelection, zone.forgeTokenDropped)) return false;
-    } else if (zone.testOnly && !RequiresThreeExits(zone.kind)) {
-        return false;
-    }
-    ServerSpawns::OfferChoices(game, level, forge ? nullptr : &layout);
+    if (zone.testOnly && !RequiresThreeExits(zone.kind)) return false;
+    ServerSpawns::OfferChoices(game, level, &layout);
     return runError.empty();
 }
 bool PlanNonCombatLayout(UnitAny* player, int level, const ZoneSlot& zone, RunLayout& layout) {
@@ -9708,11 +9701,9 @@ bool PlanNonCombatLayout(UnitAny* player, int level, const ZoneSlot& zone, RunLa
             });
         return PlanSanctuaryLayout(room, player, layout);
     case Kind::Forge:
-        // A settled altar restores its award and exits, never the three
-        // lecterns. Their exact tiles can be occupied on the next visit.
-        return RoguelikeProgression::ForgeChoiceReopensPortals(
-            zone.forgeSelection, zone.forgeTokenDropped) ||
-            PlanSummitForgeLayout(room, player, level, zone.forgeCount, layout);
+        // Saved selections reconcile their award, never their old lecterns.
+        return PlanSummitForgeLayout(room, player, level,
+            zone.forgeSelection < 0 ? zone.forgeCount : 0, layout);
     case Kind::Armory: return PlanArmoryLayout(room, player, level, layout);
     case Kind::Chest:
     case Kind::EvilUrns:
@@ -9745,20 +9736,14 @@ json CompleteNonCombatZone(void* game, UnitAny* player, int level,
                 (level * 2654435761u)) :
             GetTickCount() ^ frame ^ (level * 2654435761u);
         std::minstd_rand random(seed ? seed : 1);
-        Pending::Zone offer{};
         std::string error;
-        if (!PrepareForgeOffer(player, random, offer, error)) {
+        if (!PrepareForgeOffer(player, random, zone, error)) {
             runEncounters[level] = 3;
             runError = error.empty() ?
                 "Forge has no eligible Tome upgrades" : error;
             AppendForgeLeaseReleaseError(zone, runError);
             return Failure(runError);
         }
-        zone.forgeEffects = offer.forgeEffects;
-        zone.forgeCount = offer.forgeCount;
-        zone.forgeSelection = -1;
-        zone.forgeTokenDropped = false;
-        zone.forgeTokenId = 0;
     }
     ServerMonsters::Request inspect;
     inspect.operation = ServerMonsters::Operation::Area;
@@ -11091,7 +11076,6 @@ int CompleteForgeChoice(void* game, UnitAny* player, int level,
         choiceNames.erase(id);
         forge.forgeObjectIds[index] = 0;
     }
-    ServerSpawns::OfferChoices(game, level);
     return runError.empty() ? 0 : reject(runError);
 }
 void ResolveForgeInteractionReceipts(DWORD objectId, int result,
@@ -11099,7 +11083,7 @@ void ResolveForgeInteractionReceipts(DWORD objectId, int result,
     const int level = runStage.load(std::memory_order_acquire);
     if (level < 1 || level >= 255) return;
     const ZoneSlot& forge = zoneSlots[level];
-    const bool committed = RoguelikeProgression::ForgeChoiceReopensPortals(
+    const bool committed = RoguelikeProgression::ForgeChoiceCommitted(
         forge.forgeSelection, forge.forgeTokenDropped);
     std::lock_guard<std::mutex> lock(mutex);
     for (auto& entry : portalReceipts) {
@@ -12244,8 +12228,6 @@ bool ReadZoneSnapshot(const json& value, int expectedLevel, int legacyDepth,
         return false;
     }
     cleared = value["cleared"].get<bool>();
-    if (kind == static_cast<int>(Pending::ZoneKind::Forge) &&
-        cleared && !zone.forgeCount) return false;
     // A noncombat clear means entry progress. Its remaining actors and exits
     // still need reconstruction from the saved per-claim ledgers.
     zone.resumeCleared = cleared &&
@@ -14382,8 +14364,9 @@ int TakeZoneArena(RoguelikeProgression::OfferArenas& pool,
     using RoguelikeProgression::ArenaUsage;
     const auto* preset = EventMap(zone);
     // Random encounters share their terrain with combat and need one extra slot.
-    if (RequiresThreeExits(zone.kind) && !pool.HasForwardArenas(preset ? 3 : 4)) return 0;
     auto usage = ArenaUsageForZone(zone.kind);
+    if (RequiresThreeExits(zone.kind) &&
+        !pool.HasForwardArenas(preset || usage == ArenaUsage::Summit ? 3 : 4)) return 0;
     const bool boss = BossZone(zone.kind);
     if (boss && (zone.classId == 998 ||
             RoguelikeBosses::Roster(zone.classId, zone.bossFormation)[1] >= 0))
@@ -14522,7 +14505,8 @@ void OfferChoices(void* game, int level, const RunLayout* supplied) {
     }
     const bool threeExits = RequiresThreeExits(zoneSlots[level].kind);
     const auto kind = zoneSlots[level].kind;
-    const bool fixedExits = kind == Pending::ZoneKind::Armory || kind == Pending::ZoneKind::Imbue ||
+    const bool fixedExits = kind == Pending::ZoneKind::Forge ||
+        kind == Pending::ZoneKind::Armory || kind == Pending::ZoneKind::Imbue ||
         kind == Pending::ZoneKind::EvilUrns || kind == Pending::ZoneKind::Shrine ||
         kind == Pending::ZoneKind::TreasureFallen ||
         (kind == Pending::ZoneKind::Chest && runEncounters[level] != kEncounterDegraded);
@@ -15160,6 +15144,11 @@ void AwardRecoveredFinale(void* game, UnitAny* boss, int level) {
 // Every Tristram death, including a summon, bypasses the kill ledger and
 // ordinary/premium rolls. Still record the trio and check for the last add.
 bool AllowKillLoot(void* game, UnitAny* defender, int level) {
+    if (NestHatchling(defender)) {
+        ++zoneSlots[level].suppressedHatchlings;
+        TryCompleteClear(game, level);
+        return false;
+    }
     if (!BossZone(zoneSlots[level].kind)) return true;
     if (!RecordBossDefeat(game, defender, level)) return false;
     if (!UberTristramArena(level)) return true;

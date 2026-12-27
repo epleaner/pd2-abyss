@@ -25,6 +25,7 @@ struct Request {
     RoguelikeLoot::RewardFocus focus = RoguelikeLoot::RewardFocus::Equipment;
     unsigned rewardBonusBP = 0;
     const wchar_t* forgeOutcome = nullptr;
+    int bossClassId = -1;
     bool uber = false;
     bool twin = false;
     const wchar_t* company = nullptr;
@@ -272,6 +273,11 @@ inline bool AppendMonsterArea(wchar_t* output, std::size_t capacity,
     return AppendText(output, capacity, length, L"Area");
 }
 
+// S14 Patch #2: Canight spawns Madness and Hysteria, both with Immune Passive.
+constexpr bool IsImmuneWispEncounter(int bossClassId) noexcept {
+    return bossClassId == 743 || bossClassId == 744 || bossClassId == 799;
+}
+
 inline bool Format(const Request& request, wchar_t* output,
     std::size_t capacity) {
     if (!output || !capacity) return false;
@@ -339,7 +345,9 @@ inline bool Format(const Request& request, wchar_t* output,
     }
     if (!AppendColor(output, capacity, length, monsterColor) ||
         !AppendMonsterName(output, capacity, length, request) ||
-        (request.twin && !AppendText(output, capacity, length, L"\u00ffc5, Twin")) ||
+        (IsImmuneWispEncounter(request.bossClassId) &&
+            !AppendText(output, capacity, length, L"\u00ffc1, Dangerous!")) ||
+        (request.twin && !AppendText(output, capacity, length, L"\u00ffc1, Twin")) ||
         (request.company && (!AppendText(output, capacity, length, L"\u00ffc4, ") ||
             !AppendText(output, capacity, length, request.company))) ||
         (request.reinforcement && (!AppendText(output, capacity, length, L", ") ||

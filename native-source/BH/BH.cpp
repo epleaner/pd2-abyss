@@ -232,8 +232,8 @@ void AppendDepthAffixes(UnitAny* item, wchar_t* out) {
             const auto active = RoguelikeDepthMagic::ReadTome([item](unsigned stat) {
                 return D2COMMON_GetUnitStat(item, stat, 0);
             });
-            RoguelikeDepthMagic::FormatTomeTooltip(out + used, capacity - used,
-                ServerSpawns::TooltipRunDepth(), active);
+            RoguelikeDepthMagic::FormatTomeTooltip(out, capacity,
+                ServerSpawns::TooltipRunDepth(), active, used);
             return;
         }
         if (text && text->szCode[0] == 'f' && text->szCode[1] == 'g') {

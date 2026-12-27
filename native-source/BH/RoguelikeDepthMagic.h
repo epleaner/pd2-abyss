@@ -339,18 +339,25 @@ inline bool FormatInscriptionValues(wchar_t* out, std::size_t capacity, unsigned
 }
 
 inline bool FormatTomeTooltip(wchar_t* out, std::size_t capacity, unsigned depth,
-    const Inscriptions& active) {
-    if (active == Inscriptions{})
-        return FormatInscriptionValues(out, capacity, depth, active);
-    // The property renderer draws bottom-up. Reset to white before the totals.
+    const Inscriptions& active, std::size_t used = 0) {
+    if (used >= capacity) return false;
+    // PD2 renders bottom-up. Put the gray count before even the stock properties.
+    wchar_t footer[48];
+    unsigned remaining = 0;
+    for (bool learned : active) remaining += !learned;
+    const int count = std::swprintf(footer, 48, L"\u00ffc5%u/%u inscriptions remaining\u00ffc0\n",
+        remaining, static_cast<unsigned>(active.size()));
     constexpr wchar_t heading[] = L"\u00ffc8Based on run depth\u00ffc0\n";
-    constexpr std::size_t length = sizeof(heading) / sizeof(wchar_t) - 1;
-    if (capacity <= length ||
-        !FormatInscriptionValues(out + length, capacity - length, depth, active)) {
-        if (capacity) *out = 0;
+    const std::size_t length = remaining == active.size() ? 0 : sizeof(heading) / sizeof(wchar_t) - 1;
+    const std::size_t start = used + count + length;
+    if (count < 0 || start >= capacity ||
+        !FormatInscriptionValues(out + start, capacity - start, depth, active)) {
+        out[used] = 0;
         return false;
     }
-    std::wmemcpy(out, heading, length);
+    if (used) std::wmemmove(out + count, out, used);
+    std::wmemcpy(out, footer, count);
+    if (length) std::wmemcpy(out + count + used, heading, length);
     return true;
 }
 }

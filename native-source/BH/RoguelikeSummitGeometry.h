@@ -143,6 +143,15 @@ constexpr std::array<Tile, 3> Triangle(Tile center) noexcept {
         {center.x + kTomeOffsets[1].x, center.y + kTomeOffsets[1].y},
         {center.x + kTomeOffsets[2].x, center.y + kTomeOffsets[2].y}}};
 }
+// Share the open Summit mosaic between two triangles. The lowest lectern
+// projects to y=10; even the two upper exits project below it at y=16.
+constexpr std::array<Tile, 3> ForgeAltars(Tile center) noexcept {
+    return Triangle({center.x - 4, center.y - 4});
+}
+constexpr std::array<Tile, 3> ForgeExits(Tile center) noexcept {
+    return {{{center.x + 3, center.y + 13}, {center.x + 13, center.y + 3},
+        {center.x + 15, center.y + 15}}};
+}
 // Preserve the saved weapon pair and armor pair; append the third column.
 constexpr unsigned kArmoryRackCount = 6;
 constexpr bool WeaponRack(unsigned index) noexcept { return index < 2 || index == 4; }

@@ -353,7 +353,7 @@ constexpr const wchar_t* ForgeOutcome(ForgeEffect effect) noexcept {
     const unsigned index = static_cast<unsigned>(effect);
     return index < forgeEffectCount ? forgeOutcomes[index] : nullptr;
 }
-constexpr bool ForgeChoiceReopensPortals(int selection,
+constexpr bool ForgeChoiceCommitted(int selection,
     bool tokenDropped) noexcept {
     return selection >= 0 && tokenDropped;
 }
