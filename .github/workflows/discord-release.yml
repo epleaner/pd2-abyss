@@ -49,9 +49,11 @@ jobs:
               allowed_mentions: {parse: []},
               flags: 4,
               content: ("**" + $title[:128] + "**\n" +
-                ($notes | if length > 700 then .[:699] + "…" else . end) +
+                ($notes | if env.SUMMARY == "" and length > 700 then .[:699] + "…" else . end) +
                 "\n\nDownload and full notes: <https://github.com/" + env.GITHUB_REPOSITORY + "/releases/latest>")
-            }' > announcement.json
+            } |
+            if (.content | length) > 2000 then error("Shorten the Discord roundup") else . end
+            ' > announcement.json
       - name: Post to Discord announcements
         env:
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
