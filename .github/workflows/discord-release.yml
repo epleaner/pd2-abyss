@@ -42,14 +42,16 @@ jobs:
             (if env.TITLE != "" then env.TITLE else (.name // .tag_name) end) as $title |
             (if env.SUMMARY != "" then env.SUMMARY else
               ((.body // "") | gsub("\r"; "") | split("\n") |
-               map(select(test("^[-*] "))) | .[:4] | join("\n"))
+               map(select(test("^ *[-*] "))) | join("\n"))
             end) as $notes |
             if ($notes | length) == 0 then error("Expected patch note bullets or a summary") else . end |
             {
               allowed_mentions: {parse: []},
               flags: 4,
               content: ("**" + $title[:128] + "**\n" +
-                ($notes | if env.SUMMARY == "" and length > 700 then .[:699] + "…" else . end) +
+                ($notes | if env.SUMMARY == "" and length > 700 then
+                   .[:695] | sub("\n[^\n]*$"; "") | sub("\n- \\*\\*[^\n]+\\*\\*$"; "") + "\n…"
+                 else . end) +
                 "\n\nDownload and full notes: <https://github.com/" + env.GITHUB_REPOSITORY + "/releases/latest>")
             } |
             if (.content | length) > 2000 then error("Shorten the Discord roundup") else . end
