@@ -296,7 +296,7 @@ struct ZoneSlot {
     json fortifiedPack; // Server identities at construction, not snapshot state.
     json encounter;
     bool replayCombat = false, killedHostile = false;
-    unsigned suppressedHatchlings = 0;
+    unsigned suppressedKills = 0;
     json invaders;
     RoguelikeUberSources::Invaders sourceInvaders;
     int uberTier = 0;
@@ -1441,12 +1441,11 @@ UnitAny* __fastcall EventPortalHook(void* game, UnitAny* source, int x, int y,
 }
 Create originalNaturalDrop = nullptr;
 UnitAny* __stdcall NaturalDropHook(void* game, Drop* drop, int flags);
-// Nest (srvdofunc 91) marks its summons only after construction. The same
-// four bird classes also occur as ordinary and supplemental pack members.
-bool NestHatchling(const UnitAny* unit) {
-    constexpr unsigned flags = UNITFLAG_NO_TREASURE | UNITFLAG_NO_EXPERIENCE;
-    return unit->dwTxtFileNo >= 15 && unit->dwTxtFileNo <= 18 &&
-        (unit->dwFlags & flags) == flags;
+// Resurrection and Nest set both flags, but maggot eggs and young only
+// carry NO_EXPERIENCE. Never infer a summon from its monster class.
+bool SuppressKillReward(int area, const UnitAny* unit) {
+    return (unit->dwFlags & UNITFLAG_NO_EXPERIENCE) &&
+        !runBossDefeats[area].Contains(unit->dwUnitId);
 }
 bool SuppressTreasureFallenDrop(void* game, Drop* drop);
 void* originalMarketCaption = nullptr;
@@ -3752,7 +3751,7 @@ UnitAny* RollNaturalDrop(void* game, Drop* drop, int flags, const ItemsTxt* base
     if (!monsterDrop || zoneSlots[area].kind == Pending::ZoneKind::EvilUrns)
         return originalNaturalDrop(game, drop, flags);
     if (area == 20 && runRootLevel == 20) return nullptr;
-    if (zoneSlots[area].replayCombat || NestHatchling(drop->unit)) return nullptr;
+    if (zoneSlots[area].replayCombat || SuppressKillReward(area, drop->unit)) return nullptr;
     // The engine rolls a second treasure class independently of OnNaturalKill.
     // Never let it bypass the focus, rune weights or scripted trophy selector.
     if (!base || base->bunique || drop->quality == 5 || drop->quality == 7 ||
@@ -5080,7 +5079,7 @@ json InspectLevels(void* game, UnitAny* player, const Pending& request) {
             {"cleared", source < 255 && runCleared[source]},
             {"population_ready", source < 255 && runPopulationReady[source]},
             {"loot_scale_bp", source < 255 ? zoneSlots[source].lootScaleBP : 0},
-            {"suppressed_hatchlings", source < 255 ? zoneSlots[source].suppressedHatchlings : 0},
+            {"suppressed_kills", source < 255 ? zoneSlots[source].suppressedKills : 0},
             {"fortified_pack", source < 255 ? zoneSlots[source].fortifiedPack : json(nullptr)},
             {"encounter", source < 255 ? runEncounters[source] : 0},
             {"invaders", source < 255 ? zoneSlots[source].invaders : json(nullptr)},
@@ -15170,8 +15169,8 @@ void AwardRecoveredFinale(void* game, UnitAny* boss, int level) {
 // Every Tristram death, including a summon, bypasses the kill ledger and
 // ordinary/premium rolls. Still record the trio and check for the last add.
 bool AllowKillLoot(void* game, UnitAny* defender, int level) {
-    if (NestHatchling(defender)) {
-        ++zoneSlots[level].suppressedHatchlings;
+    if (SuppressKillReward(level, defender)) {
+        ++zoneSlots[level].suppressedKills;
         TryCompleteClear(game, level);
         return false;
     }

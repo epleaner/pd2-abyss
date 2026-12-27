@@ -601,16 +601,17 @@ struct LateMonster {
     UnitAny* unit;
     DWORD id;
     int area, depth;
+    bool summoned;
 };
 std::vector<LateMonster> gLateMonsters;
 std::atomic<bool> gLatePending{false};
-void QueueLateMonster(void* game, UnitAny* unit, int area) {
+void QueueLateMonster(void* game, UnitAny* unit, int area, bool summoned) {
     if (gEncounterConstruction || gRetiringRoom) return;
     const int depth = ServerSpawns::CombatRunDepth(game, area);
     if (!depth) return;
     std::lock_guard<std::mutex> lock(gNaturalSamplesMutex);
     if (game != gNaturalGame.load(std::memory_order_acquire)) return;
-    gLateMonsters.push_back({unit, unit->dwUnitId, area, depth});
+    gLateMonsters.push_back({unit, unit->dwUnitId, area, depth, summoned});
     gLatePending.store(true, std::memory_order_release);
 }
 bool ScaleMonsterLevel(UnitAny* unit, int level, int runDepth, int lifeBP) {
@@ -988,7 +989,7 @@ UnitAny* __fastcall NaturalHook(ConstructorRecord* record) {
     }
     if (gPopulationDepth) gPopulationCalls.fetch_add(1, std::memory_order_relaxed);
     if (!selected || (unit->dwTxtFileNo != (selected >> 16) && !nativeExtra)) {
-        QueueLateMonster(record->game, unit, cave);
+        QueueLateMonster(record->game, unit, cave, !gPopulationDepth && !scriptedBoss);
         return unit;
     }
     gNaturalCounters[3].fetch_add(1, std::memory_order_relaxed);
@@ -1297,6 +1298,10 @@ void FlushLateMonsters(void* game) {
         const int level = ServerSpawns::LateMonsterLevel(game, spawn.area, spawn.depth, unit, spawn.id);
         const MonStatsTxt* row = nullptr;
         if (!level || !ResistanceRow(unit, spawn.depth, row)) continue;
+        // Hostile skill adds can arrive without the stock no-reward flags.
+        // Leave their AI, scaling and membership in the clear census intact.
+        if (spawn.summoned)
+            unit->dwFlags |= UNITFLAG_NO_TREASURE | UNITFLAG_NO_EXPERIENCE;
         int nativeLevel = 0;
         if (ScaleEncounterMonster(unit, level, spawn.depth, nativeLevel,
                 ServerSpawns::UberRoot(game, spawn.area)))
