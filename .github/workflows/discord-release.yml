@@ -1,5 +1,7 @@
 name: Announce Abyss release on Discord
 on:
+  release:
+    types: [published]
   workflow_dispatch:
     inputs:
       tag:
@@ -17,14 +19,16 @@ permissions:
 
 jobs:
   announce:
-    if: github.ref == 'refs/heads/main'
+    if: >-
+      (github.event_name == 'release' && !github.event.release.prerelease) ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:
       - name: Prepare announcement for a published release
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ inputs.tag }}
+          TAG: ${{ github.event.release.tag_name || inputs.tag }}
           TITLE: ${{ inputs.title }}
           SUMMARY: ${{ inputs.summary }}
         shell: bash
@@ -35,19 +39,19 @@ jobs:
             if .tag_name != env.TAG or .draft != false or .prerelease != false then
               error("Choose a published, stable release")
             else . end |
-            if (env.TITLE | length) > 128 or (env.SUMMARY | length) > 1800 then
-              error("Use at most 128 characters for the title and 1800 for the summary")
-            else . end | {
-            allowed_mentions: {parse: []},
-            embeds: [{
-              title: (if env.TITLE != "" then env.TITLE else (.name // .tag_name)[:128] end),
-              url: .html_url,
-              description: (if env.SUMMARY != "" then env.SUMMARY else
-                ((.body // "") | if length > 1800 then .[:1799] + "…" else . end) end),
-              fields: [{name: "The Abyss", value: ("[Download and full release notes](" + .html_url + ")")}],
-              color: 15779438
-            }]
-          }' > announcement.json
+            (if env.TITLE != "" then env.TITLE else (.name // .tag_name) end) as $title |
+            (if env.SUMMARY != "" then env.SUMMARY else
+              ((.body // "") | gsub("\r"; "") | split("\n") |
+               map(select(test("^[-*] "))) | .[:4] | join("\n"))
+            end) as $notes |
+            if ($notes | length) == 0 then error("Expected patch note bullets or a summary") else . end |
+            {
+              allowed_mentions: {parse: []},
+              flags: 4,
+              content: ("**" + $title[:128] + "**\n" +
+                ($notes | if length > 700 then .[:699] + "…" else . end) +
+                "\n\nDownload and full notes: <https://github.com/" + env.GITHUB_REPOSITORY + "/releases/latest>")
+            }' > announcement.json
       - name: Post to Discord announcements
         env:
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
@@ -56,4 +60,6 @@ jobs:
           curl --fail --silent --show-error --max-time 30 \
               -H 'Content-Type: application/json' --data-binary @announcement.json \
               "${DISCORD_WEBHOOK_URL:?Missing Discord webhook}?wait=true" |
-            jq -e '(.channel_id == "1584260216168390857") and (.id != null)'
+            jq -e --slurpfile sent announcement.json '
+              .channel_id == "1584260216168390857" and .id != null and
+              .content == $sent[0].content and (.embeds | length) == 0'

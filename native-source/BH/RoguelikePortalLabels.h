@@ -346,8 +346,8 @@ inline bool Format(const Request& request, wchar_t* output,
     if (!AppendColor(output, capacity, length, monsterColor) ||
         !AppendMonsterName(output, capacity, length, request) ||
         (IsImmuneWispEncounter(request.bossClassId) &&
-            !AppendText(output, capacity, length, L"\u00ffc1, Dangerous!")) ||
-        (request.twin && !AppendText(output, capacity, length, L"\u00ffc1, Twin")) ||
+            !AppendText(output, capacity, length, L", \u00ffc1Dangerous!")) ||
+        (request.twin && !AppendText(output, capacity, length, L", \u00ffc1Twin")) ||
         (request.company && (!AppendText(output, capacity, length, L"\u00ffc4, ") ||
             !AppendText(output, capacity, length, request.company))) ||
         (request.reinforcement && (!AppendText(output, capacity, length, L", ") ||

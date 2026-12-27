@@ -11,6 +11,15 @@ constexpr unsigned kPrice = 1000000;
 constexpr unsigned kChoices = 5;
 constexpr unsigned kSoldOut = (1u << kChoices) - 1;
 
+// S14 checks the map first, then vendor 147. Extend only the refresh
+// checks (draw, hit test, hotkey, controller hint and controller action).
+constexpr unsigned kRefreshCalls[] = {0x2ed91b, 0x2ebbb1, 0x2bc6fe, 0x296e92, 0x299ff5};
+constexpr bool RefreshCaller(std::uintptr_t returnRva) {
+    for (unsigned call : kRefreshCalls)
+        if (returnRva == call + 5) return true;
+    return false;
+}
+
 constexpr unsigned TierCount(int depth) {
     return depth < 1 ? 0 : depth < 35 ? 1 : depth < 65 ? 2 : 3;
 }

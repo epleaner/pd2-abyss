@@ -995,6 +995,14 @@ bool MarketActive(int area) {
         zoneSlots[area].configured &&
         zoneSlots[area].kind == Pending::ZoneKind::Merchant && runCleared[area];
 }
+using MapAreaCheck = int (__fastcall*)(int);
+MapAreaCheck originalMapAreaCheck = nullptr;
+uintptr_t marketModuleBase = 0;
+int __fastcall MarketMapAreaHook(int area) {
+    const auto caller = reinterpret_cast<uintptr_t>(_ReturnAddress()) - marketModuleBase;
+    if (RoguelikeGheed::RefreshCaller(caller) && MarketActive(area)) return 1;
+    return originalMapAreaCheck(area);
+}
 int MarketStockDepth() {
     const int area = runStage.load(std::memory_order_acquire);
     return area >= 13 && area < 255 ? (std::min)(99, zoneSlots[area].depth) : 0;
@@ -1972,6 +1980,22 @@ bool InstallChoiceNames(std::string& error) {
         error = "unrecognized pinned S14 Gheed purchase path";
         return false;
     }
+    BYTE* mapCheck = pricing + 0x37C580;
+    const BYTE mapEntry[] = {0x8d,0x81,0x77,0xff,0xff,0xff,0x83,0xf8,0x49};
+    if (!matchesGheed(mapCheck, mapEntry)) {
+        error = "unrecognized pinned S14 map check";
+        return false;
+    }
+    for (unsigned offset : RoguelikeGheed::kRefreshCalls) {
+        const BYTE* call = pricing + offset;
+        if (!Readable(call, 5) || *call != 0xe8 ||
+            call + 5 + *reinterpret_cast<const int32_t*>(call + 1) != mapCheck) {
+            error = "unrecognized pinned S14 Gheed refresh check";
+            return false;
+        }
+    }
+    marketModuleBase = reinterpret_cast<uintptr_t>(pricing);
+    originalMapAreaCheck = reinterpret_cast<MapAreaCheck>(mapCheck);
     createGheedUnique = reinterpret_cast<GheedUnique>(pricing + 0x384240);
     originalGheedCopy = gameImage + 0xBEB06;
     gheedCopyNext = gameImage + 0xBEB10;
@@ -2142,6 +2166,8 @@ bool InstallChoiceNames(std::string& error) {
     if (!ok || endError != ERROR_NO_MORE_FILES ||
         DetourAttach(&originalUnitName, reinterpret_cast<void*>(UnitNameHook)) != NO_ERROR ||
         DetourAttach(&originalMarketCaption, reinterpret_cast<void*>(MarketCaptionHook)) != NO_ERROR ||
+        DetourAttach(reinterpret_cast<void**>(&originalMapAreaCheck),
+            reinterpret_cast<void*>(MarketMapAreaHook)) != NO_ERROR ||
         DetourAttach(&originalMarketHireList, reinterpret_cast<void*>(MarketHireListHook)) != NO_ERROR ||
         DetourAttach(&originalMarketHireLookupCall, reinterpret_cast<void*>(MarketHireLookupHook)) != NO_ERROR ||
         DetourAttach(&originalMarketHireGate, reinterpret_cast<void*>(MarketHireGateHook)) != NO_ERROR ||
