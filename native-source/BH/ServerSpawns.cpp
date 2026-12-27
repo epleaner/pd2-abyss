@@ -632,12 +632,13 @@ bool AttachSanctuaryBank(BYTE* game, HMODULE common) {
     FARPROC imported = nullptr;
     if (!target || !Readable(game + 0xF8544, sizeof(imported))) return false;
     memcpy(&imported, game + 0xF8544, sizeof(imported));
-    // PD2 replaces packet 0x18. Its page-4 insert uses its own #10057 thunk.
+    // PD2 handles bank buttons (0x4F) and grid insertion (0x18) through
+    // its own #10057 thunk. Only the initial open still runs in D2Game.
     const BYTE* pd = reinterpret_cast<const BYTE*>(GetModuleHandleA("ProjectDiablo.dll"));
     if (imported != target || !pd) return false;
     stashRoomChecks = {{
         {game + 0x712B3, true}, {game + 0x712CA, false},
-        {game + 0x7185A, true}, {game + 0x71876, false},
+        {pd + 0x399AEC, true}, {pd + 0x399B0A, false},
         {pd + 0x3946A0, true},
     }};
     for (const auto& check : stashRoomChecks) {
@@ -646,7 +647,8 @@ bool AttachSanctuaryBank(BYTE* game, HMODULE common) {
         if (!Readable(call, 7) || call[0] != 0xE8 || call[5] != 0x85 || call[6] != 0xC0)
             return false;
         memcpy(&delta, call + 1, sizeof(delta));
-        const BYTE* thunk = check.caller == pd + 0x3946A0 ? pd + 0x30A7D0 : game + 0xA808;
+        const BYTE* thunk = check.caller == game + 0x712B3 || check.caller == game + 0x712CA ?
+            game + 0xA808 : pd + 0x30A7D0;
         if (delta != thunk - check.caller) return false;
     }
     nativeRoomInTown = reinterpret_cast<RoomInTown>(target);
