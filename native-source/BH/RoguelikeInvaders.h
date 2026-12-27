@@ -77,12 +77,10 @@ struct HeroKit {
 constexpr bool IsHero(int monster) {
     return monster >= 1183 && monster <= 1189;
 }
-// Gear promotions compound the depth multiplier. Ease into half damage
-// from 80 to 100 for the whole hit, including spells and missile components.
-constexpr int TwinHit(int raw, int depth) {
-    if (raw <= 0 || depth <= 80) return raw;
-    const int weight = depth >= 100 ? 20 : 120 - depth;
-    return static_cast<int>((std::int64_t(raw) * weight + 20) / 40);
+// Halve the entire curve, not the multiplier as depth increases: a falling
+// multiplier can overpower the underlying growth between gear promotions.
+constexpr int TwinHit(int scaled) {
+    return scaled > 0 ? scaled / 2 + scaled % 2 : scaled;
 }
 constexpr bool FireCaster(int monster) { return monster == 1289 || monster == 1186; }
 constexpr bool Caster(int monster) {

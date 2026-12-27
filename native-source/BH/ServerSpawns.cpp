@@ -849,6 +849,20 @@ __declspec(naked) wchar_t* PortalHoverHook() {
     }
 }
 sgptDataTable* Tables();
+// BodyLocs.txt stops at gloves. The S14 starter builder also accepts
+// equipment locations 11/12, but CharStats.txt cannot name those locations.
+// Substitute descriptors only for the Amazon's loose arrows and empty slot.
+const BYTE* __fastcall StarterSlot(const CharStatsTxt* row, unsigned index) {
+    const auto* kit = reinterpret_cast<const BYTE*>(&row->dwItem1);
+    const BYTE* slot = kit + index * 8;
+    if (index != 3 && index != 4) return slot;
+    const auto* tables = Tables();
+    if (!tables || row != tables->pCharStatsTxt || memcmp(kit + 24, "aqv \0\1", 6) ||
+        kit[37]) return slot;
+    static constexpr BYTE bow[] = {'s','b','w',' ',11,1,0,0};
+    static constexpr BYTE arrows[] = {'a','q','v',' ',12,1,0,0};
+    return index == 3 ? bow : arrows;
+}
 bool RewardTables(D2ItemDataTbl*& bases, sgptDataTable*& records);
 bool RewardBase(const D2ItemDataTbl* table, const sgptDataTable* itemTypes,
     int index, int itemLevel, int playerLevel, bool starter, int sockets,
@@ -14842,7 +14856,7 @@ void ScaleRoguelikeDamage(void* game, UnitAny* attacker, UnitAny* defender,
     if (!game || runGame.load(std::memory_order_acquire) != game || level < 13 ||
         level > 254 || !zoneSlots[level].configured) return;
     ServerMonsters::FlushLateMonsters(game);
-    if ((!BossZone(zoneSlots[level].kind) && zoneSlots[level].absoluteDepth <= 80) ||
+    if ((!BossZone(zoneSlots[level].kind) && zoneSlots[level].absoluteDepth <= 50) ||
         !attacker || !defender ||
         !Readable(attacker, sizeof(UnitAny)) || !Readable(defender, sizeof(UnitAny)) ||
         !Readable(defender->pPath, sizeof(Path)) ||
@@ -14896,8 +14910,8 @@ void ScaleRoguelikeDamage(void* game, UnitAny* attacker, UnitAny* defender,
                 nativeLevel / 2) / nativeLevel : original;
         if (value > INT_MAX) return;
         scaled[i] = RoguelikeUber::ScaleHit(static_cast<int>(value), depth, uber);
-        if (twin) scaled[i] = RoguelikeInvaders::TwinHit(scaled[i], depth);
-        if (value > 0 && depth > 99) {
+        if (twin) scaled[i] = RoguelikeInvaders::TwinHit(scaled[i]);
+        if (value > 0 && (depth > 99 || twin)) {
             hitBefore[i] = static_cast<int>(value);
             hitAfter[i] = scaled[i];
         }
@@ -16194,13 +16208,13 @@ bool StarterKitReady(UnitAny* player, std::string& error) {
         error = "starter class row unavailable";
         return false;
     }
-    const BYTE* kit = reinterpret_cast<const BYTE*>(
-        &tables->pCharStatsTxt[player->dwTxtFileNo].dwItem1);
+    const auto* row = &tables->pCharStatsTxt[player->dwTxtFileNo];
     unsigned count = 0;
     for (unsigned index = 0; index < 10; ++index) {
+        const BYTE* slot = StarterSlot(row, index);
         DWORD code = 0;
-        memcpy(&code, kit + index * 8, sizeof(code));
-        const BYTE quantity = kit[index * 8 + 5];
+        memcpy(&code, slot, sizeof(code));
+        const BYTE quantity = slot[5];
         if (!quantity) continue;
         int baseId = -1;
         if (!code || quantity > 16 ||
@@ -16222,12 +16236,12 @@ bool CreateDeathStarterKit(const DeathBindings& bound, void* game,
     auto nativeStarter = reinterpret_cast<void (__stdcall*)(UnitAny*, void*)>(
         const_cast<BYTE*>(bound.server + 0x385C0));
     nativeStarter(player, game);
-    const BYTE* kit = reinterpret_cast<const BYTE*>(
-        &Tables()->pCharStatsTxt[player->dwTxtFileNo].dwItem1);
+    const auto* row = &Tables()->pCharStatsTxt[player->dwTxtFileNo];
     for (unsigned index = 0; index < 10; ++index) {
+        const BYTE* slot = StarterSlot(row, index);
         DWORD code = 0;
-        memcpy(&code, kit + index * 8, sizeof(code));
-        if (!kit[index * 8 + 5]) continue;
+        memcpy(&code, slot, sizeof(code));
+        if (!slot[5]) continue;
         unsigned matches = 0;
         for (UnitAny* item = D2COMMON_GetItemFromInventory(player->pInventory);
              item; item = D2COMMON_GetNextItemFromInventory(item)) {
@@ -16240,12 +16254,12 @@ bool CreateDeathStarterKit(const DeathBindings& bound, void* game,
             const ItemsTxt* text = D2COMMON_GetItemText(item->dwTxtFileNo);
             if (Readable(text, sizeof(ItemsTxt)) && text->dwcode == code &&
                 item->pItemData->ItemLocation != STORAGE_STASH &&
-                (!kit[index * 8 + 4] ||
+                (!slot[4] ||
                  (item->dwMode == ITEM_MODE_EQUIPPED &&
-                  item->pItemData->BodyLocation == kit[index * 8 + 4])))
+                  item->pItemData->BodyLocation == slot[4])))
                 ++matches;
         }
-        if (matches < kit[index * 8 + 5]) {
+        if (matches < slot[5]) {
             error = "native starter kit incomplete; never retry builder";
             return false;
         }
@@ -16342,6 +16356,9 @@ void HandleRunDeath() {
 json RunSnapshotStatus() {
     std::lock_guard<std::mutex> lock(mutex);
     return lastRunSnapshotStatus;
+}
+const BYTE* __fastcall CreationSlot(const CharStatsTxt* row, unsigned index) {
+    return StarterSlot(row, index);
 }
 void EnsureInstalled() {
     if (originalChat && hookPairReady.load(std::memory_order_acquire)) return;

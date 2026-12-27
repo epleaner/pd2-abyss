@@ -42,13 +42,34 @@ WNDPROC BH::OldWNDPROC = nullptr;
 Patch* BH::oogDraw = nullptr;
 BHApp App;
 
-namespace ServerSpawns { unsigned TooltipRunDepth(); }
+namespace ServerSpawns {
+    unsigned TooltipRunDepth();
+    const BYTE* __fastcall CreationSlot(const CharStatsTxt* row, unsigned index);
+}
 #include "RoguelikeImbuePanel.inc"
 namespace {
     Patch* gameLoop = nullptr;
     Patch* runConsumableName = nullptr;
     Patch* imbuePanelDraw = nullptr;
     constexpr BYTE kImbueDrawSite[] = { 0x5E, 0x5B, 0x59, 0xC2, 0x04, 0x00 };
+    // Install before the first single-player game. The server's in-game
+    // hooks aren't active yet when a new character receives starting gear.
+    Patch* starterItem = nullptr;
+    void* originalStarterItem = nullptr;
+    constexpr BYTE kStarterSite[] = {0xe8,0x61,0xfe,0xff,0xff};
+    using ServerSpawns::CreationSlot;
+    __declspec(naked) void StarterItemIntercept() {
+        // EAX=player, stack=(game, class row, index, slot).
+        __asm {
+            push eax
+            mov ecx, [esp + 12]
+            mov edx, [esp + 16]
+            call CreationSlot
+            mov [esp + 20], eax
+            pop eax
+            jmp dword ptr [originalStarterItem]
+        }
+    }
     Patch* normalTomeAffix = nullptr;
     void* originalTomeAffix = nullptr;
     constexpr BYTE kTomeAffixSite[] = { 0xE8, 0xDA, 0xFC, 0xFF, 0xFF };
@@ -151,7 +172,7 @@ namespace {
 
     bool RemoveEnginePatches() {
         bool ok = true;
-        for (auto* patch : {normalTomeAffix, imbuePanelDraw, runConsumableName, BH::oogDraw, gameLoop})
+        for (auto* patch : {starterItem, normalTomeAffix, imbuePanelDraw, runConsumableName, BH::oogDraw, gameLoop})
             if (!patch->Remove()) ok = false;
         return ok;
     }
@@ -292,6 +313,7 @@ bool BH::Startup(HINSTANCE module, VOID* reserved) {
     }
     if (!MatchesSite("D2Client.dll", 0x44230, kGameLoopSite, sizeof(kGameLoopSite)) ||
         !MatchesSite("D2Game.dll", 0x10561, kTomeAffixSite, sizeof(kTomeAffixSite)) ||
+        !MatchesSite("D2Game.dll", 0x3860A, kStarterSite, sizeof(kStarterSite)) ||
         !MatchesSite("D2Client.dll", 0xC3DB4, kImbueDrawSite, sizeof(kImbueDrawSite)) ||
         !MatchesSite("D2Client.dll", 0x92366, kRunNameSite, sizeof(kRunNameSite)) ||
         !MatchesSite("D2Win.dll", 0x18911, kOogDrawSite, sizeof(kOogDrawSite))) {
@@ -342,6 +364,9 @@ void BH::Initialize() {
         reinterpret_cast<int>(RoguelikeImbuePanel::DrawIntercept), sizeof(kImbueDrawSite));
     runConsumableName = new Patch(Call, D2CLIENT, { 0x92366, 0x96736 },
         reinterpret_cast<int>(RunConsumableNameIntercept), sizeof(kRunNameSite));
+    originalStarterItem = reinterpret_cast<BYTE*>(GetModuleHandleA("D2Game.dll")) + 0x38470;
+    starterItem = new Patch(Call, D2GAME, { 0x3860A, 0x3860A },
+        reinterpret_cast<int>(StarterItemIntercept), sizeof(kStarterSite));
     originalTomeAffix = reinterpret_cast<BYTE*>(GetModuleHandleA("D2Game.dll")) + 0x10240;
     normalTomeAffix = new Patch(Call, D2GAME, { 0x10561, 0x10561 },
         reinterpret_cast<int>(NormalTomeAffixIntercept), sizeof(kTomeAffixSite));
@@ -357,6 +382,9 @@ void BH::Initialize() {
         !imbuePanelDraw->Install() ||
         !InstalledAt("D2Client.dll", 0xC3DB4,
                      reinterpret_cast<const void*>(RoguelikeImbuePanel::DrawIntercept), sizeof(kImbueDrawSite)) ||
+        !starterItem->Install() ||
+        !InstalledAt("D2Game.dll", 0x3860A,
+                     reinterpret_cast<const void*>(StarterItemIntercept), sizeof(kStarterSite)) ||
         !normalTomeAffix->Install() ||
         !InstalledAt("D2Game.dll", 0x10561,
                      reinterpret_cast<const void*>(NormalTomeAffixIntercept), sizeof(kTomeAffixSite))) {
