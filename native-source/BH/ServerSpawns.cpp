@@ -9184,7 +9184,13 @@ json WarpToFreshLevel(void* game, UnitAny* player, int level) {
         y = landing.y;
     }
     // Population can run inside the transfer, before the player changes rooms.
-    ServerMonsters::BeginArrival(game, level, x, y);
+    const bool combat = level == 20 || (level >= 13 && level <= 254 &&
+        zoneSlots[level].configured && CombatZone(zoneSlots[level].kind));
+    if (!ServerMonsters::BeginArrival(game, player, destination, x, y, combat, error)) {
+        if (summitForge || installed || level == 163)
+            AppendForgeLeaseReleaseError(zoneSlots[level], error);
+        return Failure("cannot establish walkable encounter floor: " + error);
+    }
     int accepted = 0;
     // E19C0 passes ECX as the low (X) word and EAX as the high (Y) word
     // to D2Common ordinal 10533; these are not conventional EAX=X, ECX=Y.

@@ -758,99 +758,136 @@ bool ScaleEncounterMonster(UnitAny* unit, int level, int runDepth,
         (std::max)(ratingFloor, hire.attackRating), uber.ratingDefenseBP) &&
         ScaleEncounterStat(unit, STAT_DEFENSE, level, nativeLevel, hire.defense, uber.ratingDefenseBP);
 }
-bool PalaceCombatMap(const Level* level) {
-    if (level->dwLevelNo < 138 || level->dwLevelNo > 254 || level->dwSizeX != 16 ||
-        (level->dwSizeY != 16 && level->dwSizeY != 19)) return false;
-    const auto* table = Tables();
-    if (!table || !table->pLvlPrest || table->dwLvlPrestRecs > 8192 ||
-        !Readable(table->pLvlPrest, size_t(table->dwLvlPrestRecs) * 0x1B0)) return false;
-    const char* expected = level->dwSizeY == 16 ?
-        "DATA\\GLOBAL\\TILES\\Act2\\Palace\\RogC-palace.ds1" :
-        "DATA\\GLOBAL\\TILES\\Act2\\Palace\\RogHrm.ds1";
-    for (DWORD i = 0; i < table->dwLvlPrestRecs; ++i) {
-        const BYTE* row = table->pLvlPrest + i * 0x1B0;
-        if (*reinterpret_cast<const DWORD*>(row + 4) == level->dwLevelNo)
-            return !strncmp(reinterpret_cast<const char*>(row + 0x44), expected, 60);
+bool RoomCatalog(Level* level, std::array<Room2*, 512>& rooms, size_t& count, std::string& error) {
+    HMODULE common = GetModuleHandleA("D2Common.dll");
+    const BYTE add[] = {0x8b,0x54,0x24,0x04,0x85,0xd2,0x75,0x1f};
+    const BYTE remove[] = {0x8b,0x4c,0x24,0x04,0x85,0xc9,0x75,0x1f};
+    auto* base = reinterpret_cast<const BYTE*>(common);
+    if (!LabProfile::VerifyCommon(error) || !base ||
+        !Readable(base + 0x3cca0, sizeof(add)) ||
+        !Readable(base + 0x3cbe0, sizeof(remove)) ||
+        memcmp(base + 0x3cca0, add, sizeof(add)) ||
+        memcmp(base + 0x3cbe0, remove, sizeof(remove)) ||
+        GetProcAddress(common, MAKEINTRESOURCEA(10401)) !=
+            reinterpret_cast<FARPROC>(const_cast<BYTE*>(base + 0x3cca0)) ||
+        GetProcAddress(common, MAKEINTRESOURCEA(11099)) !=
+            reinterpret_cast<FARPROC>(const_cast<BYTE*>(base + 0x3cbe0))) {
+        error = "unsupported native room data functions"; return false;
     }
-    return false;
+    for (Room2* room = level->pRoom2First; room; room = room->pRoom2Next) {
+        if (count == rooms.size() || !Valid(room) || room->pLevel != level ||
+            !room->dwSizeX || !room->dwSizeY ||
+            std::find(rooms.begin(), rooms.begin() + count, room) != rooms.begin() + count) {
+            error = "invalid native room catalog"; return false;
+        }
+        rooms[count++] = room;
+    }
+    if (!count) { error = "empty native room catalog"; return false; }
+    return true;
 }
-// Rooms are populated independently, including when the player and the
-// intervening rooms aren't loaded. Seed the open gallery crossings of each
-// S14 DS1, then follow live ground collision, never a monster's flight mask.
-// In particular the Cellar has *paved* floor behind its eastern outer wall.
-struct PalaceFloor {
-    BYTE reachable[40 * 40];
-    bool Build(const Room1* room) {
-        const Level* level = room->pRoom2->pLevel;
-        const CollMap* map = room->Coll;
-        if (!Valid(map) || map->dwSizeGameX != 40 ||
-            (map->dwSizeGameY != 40 && map->dwSizeGameY != 15)) return false;
-        const DWORD left = map->dwPosGameX - 5 * level->dwPosX;
-        const DWORD top = map->dwPosGameY - 5 * level->dwPosY;
-        if ((left != 0 && left != 40) ||
-            !(top == 0 || top == 40 || (top == 80 && level->dwSizeY == 19)) ||
-            map->dwSizeGameY != (top == 80 ? 15u : 40u)) return false;
-        const int cells = 40 * int(map->dwSizeGameY);
-        if (!Readable(map->pMapStart, cells * sizeof(WORD))) return false;
-        memset(reachable, 0, cells);
-        WORD queue[40 * 40];
-        int tail = 0;
-        auto visit = [&](int pos) {
-            if (pos < 40 || pos >= cells - 40 || pos % 40 == 0 || pos % 40 == 39 ||
-                reachable[pos]) return;
-            // Require a player's footprint, not a diagonal or a one-cell crack.
-            // Live units stamp NO_PATH transiently; they aren't terrain.
-            for (int dy : {-40, 0, 40}) for (int dx = -1; dx <= 1; ++dx) {
-                const WORD flags = map->pMapStart[pos + dy + dx];
-                if (flags & ((flags & 0x180) ? 0x0C09 : 0x1C09)) return;
-            }
-            reachable[pos] = 1;
-            queue[tail++] = static_cast<WORD>(pos);
-        };
-        // Harem: the two widened arches straddle x=40. Cellar: the
-        // north chambers also open south into the hall across y=40.
-        const int row = top == 0 ? 37 : top == 40 ? 5 : 4;
-        visit(row * 40 + (left ? 2 : 37));
-        if (level->dwSizeY == 16 && !top) {
-            if (left) visit(row * 40 + 25);
-            else {
-                visit(row * 40 + 12);
-                visit(row * 40 + 32);
+// Population runs room by room, sometimes with the intervening rooms unloaded.
+// Snapshot terrain once per transfer and keep only the landing's walk component.
+struct SpawnFloor {
+    int left = 0, top = 0, width = 0, height = 0;
+    enum : BYTE { Missing, Blocked, Open, Reached };
+    std::vector<BYTE> cells;
+    bool Contains(int x, int y) const {
+        return x >= left && y >= top && x - left < width && y - top < height;
+    }
+    int Index(int x, int y) const { return (y - top) * width + x - left; }
+    bool Reachable(int x, int y) const {
+        return Contains(x, y) && cells[Index(x, y)] == Reached;
+    }
+    bool Copy(Room2* meta) {
+        Room1* room = meta->pRoom1;
+        if (!Valid(room) || room->pRoom2 != meta || !Valid(room->Coll)) return false;
+        const CollMap* m = room->Coll;
+        const uint64_t n = uint64_t(m->dwSizeGameX) * m->dwSizeGameY;
+        if (!n || n > 65536 || !Contains(m->dwPosGameX, m->dwPosGameY) ||
+            uint64_t(m->dwPosGameX) + m->dwSizeGameX > DWORD(left + width) ||
+            uint64_t(m->dwPosGameY) + m->dwSizeGameY > DWORD(top + height) ||
+            !Readable(m->pMapStart, size_t(n) * sizeof(WORD))) return false;
+        for (DWORD y = 0; y < m->dwSizeGameY; ++y) {
+            BYTE* row = cells.data() + Index(m->dwPosGameX, m->dwPosGameY + y);
+            for (DWORD x = 0; x < m->dwSizeGameX; ++x) {
+                const WORD flags = m->pMapStart[y * m->dwSizeGameX + x];
+                // Live units temporarily stamp NO_PATH; do not turn them into terrain.
+                row[x] = row[x] != Missing || (flags & ((flags & 0x180) ? 0x0C09 : 0x1C09))
+                    ? Blocked : Open;
             }
         }
-        for (int head = 0; head < tail; ++head) {
+        return true;
+    }
+    bool Build(Act* act, Level* level, int x, int y, std::string& error) {
+        std::array<Room2*, 512> rooms{};
+        size_t count = 0;
+        if (!RoomCatalog(level, rooms, count, error)) return false;
+        if (!level->dwSizeX || !level->dwSizeY ||
+            uint64_t(level->dwSizeX) * level->dwSizeY > 512 * 512 ||
+            level->dwPosX > UINT16_MAX / 5 || level->dwPosY > UINT16_MAX / 5) return false;
+        left = 5 * level->dwPosX; top = 5 * level->dwPosY;
+        width = 5 * level->dwSizeX; height = 5 * level->dwSizeY;
+        if (!Contains(x, y)) return false;
+        cells.assign(width * height, Missing);
+        for (size_t i = 0; i < count; ++i) {
+            Room2* meta = rooms[i];
+            if (!Valid(meta) || meta->pLevel != level) return false;
+            const bool pin = !meta->pRoom1;
+            if (pin) D2COMMON_AddRoomData(act, level->dwLevelNo, meta->dwPosX, meta->dwPosY, nullptr);
+            const bool copied = Copy(meta);
+            if (pin) D2COMMON_RemoveRoomData(act, level->dwLevelNo, meta->dwPosX, meta->dwPosY, nullptr);
+            if (!copied) return false;
+        }
+        std::vector<int> queue;
+        auto visit = [&](int pos) {
+            if (pos < width || pos >= width * (height - 1) || cells[pos] != Open ||
+                pos % width == 0 || pos % width == width - 1) return;
+            // Require the full player footprint, even across room seams.
+            for (int dy : {-width, 0, width}) for (int dx = -1; dx <= 1; ++dx)
+                if (cells[pos + dy + dx] < Open) return;
+            cells[pos] = Reached;
+            queue.push_back(pos);
+        };
+        visit(Index(x, y));
+        for (size_t head = 0; head < queue.size(); ++head) {
             const int pos = queue[head];
             visit(pos - 1); visit(pos + 1);
-            visit(pos - 40); visit(pos + 40);
+            visit(pos - width); visit(pos + width);
         }
-        return tail != 0;
+        return !queue.empty();
     }
 };
-bool PlanPopulationSpawn(ConstructorRecord& spawn, bool palace, const Arrival* entry) {
-    PalaceFloor floor;
-    if (palace && !floor.Build(spawn.room)) return false;
+thread_local SpawnFloor gSpawnFloor;
+bool PlanPopulationSpawn(ConstructorRecord& spawn, const Arrival& entry) {
     const CollMap* map = spawn.room->Coll;
     if (!Valid(map)) return false;
     const uint64_t cells = uint64_t(map->dwSizeGameX) * map->dwSizeGameY;
     if (!cells || cells > 65536 || !Readable(map->pMapStart, size_t(cells) * sizeof(WORD))) return false;
     const int width = map->dwSizeGameX;
+    auto available = [&](int pos, int x, int y) {
+        if (!gSpawnFloor.Reachable(x, y) ||
+            entry.Distance(x, y) < RoguelikeProgression::entryClearance) return false;
+        for (int offset : {-width, 0, width}) for (int dx = -1; dx <= 1; ++dx)
+            if (map->pMapStart[pos + offset + dx] & 0x3F89) return false;
+        return true;
+    };
+    const int64_t mx = int64_t(spawn.x) - map->dwPosGameX;
+    const int64_t my = int64_t(spawn.y) - map->dwPosGameY;
+    if (mx > 0 && mx + 1 < width && my > 0 && my + 1 < map->dwSizeGameY &&
+        available(int(my * width + mx), spawn.x, spawn.y)) {
+        spawn.extra = -1;
+        return true;
+    }
     int best = -1;
     int64_t nearest = INT64_MAX;
     for (int pos = width + 1; pos < int(cells) - width - 1; ++pos) {
-        if (pos % width == 0 || pos % width == width - 1 ||
-            (palace && !floor.reachable[pos])) continue;
+        if (pos % width == 0 || pos % width == width - 1) continue;
         const int x = map->dwPosGameX + pos % width;
         const int y = map->dwPosGameY + pos / width;
-        if (entry && entry->Distance(x, y) < RoguelikeProgression::entryClearance) continue;
         const int64_t distance = (std::max)(std::abs(int64_t(x) - spawn.x), std::abs(int64_t(y) - spawn.y));
-        if (distance >= nearest) continue;
-        WORD occupied = 0;
-        for (int offset : {-width, 0, width}) for (int dx = -1; dx <= 1; ++dx)
-            occupied |= map->pMapStart[pos + offset + dx];
-        if (occupied & 0x3F89) continue;
+        if (distance >= nearest || !available(pos, x, y)) continue;
         nearest = distance;
         best = pos;
-        if (!distance) break;
     }
     if (best < 0) return false;
     spawn.x = map->dwPosGameX + best % width;
@@ -894,20 +931,19 @@ UnitAny* __fastcall NaturalHook(ConstructorRecord* record) {
     }
     const bool nativeExtra = configuredArea &&
         ServerSpawns::PreserveNativeMonsterClass(record->game, configuredArea, originalClass);
-    // EEF10 can search around a request. Pin nearby packs (including
-    // minions created inside the native constructor) to checked tiles.
-    const bool arrival = (gPopulationDepth || gPlacingArrival) &&
+    // Pin every population request, including synchronous minions: EEF10's
+    // own search can otherwise cross a wall even from a valid starting tile.
+    const bool scriptedBoss = RoguelikeUber::Classify(originalClass) != RoguelikeUber::Encounter::None;
+    const bool arrival = (gPopulationDepth || gPlacingArrival || scriptedBoss) &&
         !gRetiringRoom && readableRecord && record->game == gArrival.game &&
         Valid(record->room) && Valid(record->room->pRoom2) &&
         Valid(record->room->pRoom2->pLevel) &&
         record->room->pRoom2->pLevel->dwLevelNo == gArrival.level;
-    const bool palace = configured && PalaceCombatMap(record->room->pRoom2->pLevel);
     bool relocated = false;
     ConstructorRecord placed;
-    if (palace || (arrival && gArrival.Distance(record->x, record->y) -
-            RoguelikeProgression::entryClearance < (std::max)(0, record->extra))) {
+    if (arrival && !gSpawnFloor.cells.empty()) {
         placed = *record;
-        if (!PlanPopulationSpawn(placed, palace, arrival ? &gArrival : nullptr)) return nullptr;
+        if (!PlanPopulationSpawn(placed, gArrival)) return nullptr;
         relocated = placed.x != record->x || placed.y != record->y;
         record = &placed;
     }
@@ -1136,9 +1172,8 @@ bool Reserve(Room1* room, int px, int py, size_t count, std::vector<Tile>& tiles
     const CollMap* map = room->Coll;
     const uint64_t cells = uint64_t(map->dwSizeGameX) * map->dwSizeGameY;
     if (!cells || cells > 65536 || !Readable(map->pMapStart, static_cast<size_t>(cells) * sizeof(WORD))) return false;
-    PalaceFloor floor;
-    const bool palace = PalaceCombatMap(room->pRoom2->pLevel);
-    if (palace && !floor.Build(room)) return false;
+    const bool encounter = room->pRoom2->pLevel->dwLevelNo == gArrival.level &&
+        !gSpawnFloor.cells.empty();
     if (entry) firstRadius = (std::max)(firstRadius,
         RoguelikeProgression::entryClearance - entry->Distance(px, py));
     for (int radius = firstRadius; radius <= lastRadius && tiles.size() < count; ++radius) {
@@ -1157,8 +1192,7 @@ bool Reserve(Room1* room, int px, int py, size_t count, std::vector<Tile>& tiles
                 }
                 if (!free) continue;
                 if (entry && entry->Distance(x, y) < RoguelikeProgression::entryClearance) continue;
-                if (palace && !floor.reachable[(y - map->dwPosGameY) * 40 +
-                    (x - map->dwPosGameX)]) continue;
+                if (encounter && !gSpawnFloor.Reachable(x, y)) continue;
                 for (const Tile& reserved : tiles)
                     if (std::abs(x - reserved.x) < spacing && std::abs(y - reserved.y) < spacing) { free = false; break; }
                 if (!free) continue;
@@ -1198,17 +1232,21 @@ Room1* ReserveSpawnRoom(Room1* room, UnitAny* player, UnitAny* urn,
             tiles.clear();
         }
     }
-    if (!urn) return Reserve(room, player->pPath->xPos, player->pPath->yPos,
-        count, tiles, 3, 16, 3, entry) ? room : nullptr;
-    if (!Valid(urn) || urn->dwType != UNIT_OBJECT || !Valid(urn->pObjectPath))
-        return nullptr;
     Level* area = room->pRoom2->pLevel;
-    Room1* source = D2COMMON_GetRoomFromUnit(urn);
-    if (!ObservedRoom(player, source, area->dwLevelNo)) return nullptr;
-    const int x = urn->pObjectPath->dwPosX, y = urn->pObjectPath->dwPosY;
-    if (Reserve(source, x, y, count, tiles)) return source;
-    // The Summit ring straddles room seams. When one side fills, try the
-    // same radius around the urn in another already-loaded room, never warp.
+    Room1* source = room;
+    int x = player->pPath->xPos, y = player->pPath->yPos;
+    if (urn) {
+        if (!Valid(urn) || urn->dwType != UNIT_OBJECT || !Valid(urn->pObjectPath))
+            return nullptr;
+        source = D2COMMON_GetRoomFromUnit(urn);
+        if (!ObservedRoom(player, source, area->dwLevelNo)) return nullptr;
+        x = urn->pObjectPath->dwPosX;
+        y = urn->pObjectPath->dwPosY;
+    }
+    if (Reserve(source, x, y, count, tiles, 3, 16, 3, entry)) return source;
+    if (!urn && !entry) return nullptr;
+    // A landing or urn can straddle a seam. Keep the entire pack together
+    // in one loaded room without relaxing walkability or arrival clearance.
     unsigned visited = 0;
     for (Room2* meta = area->pRoom2First; meta; meta = meta->pRoom2Next) {
         if (++visited > 256 || !Valid(meta) || meta->pLevel != area) return nullptr;
@@ -1220,7 +1258,7 @@ Room1* ReserveSpawnRoom(Room1* room, UnitAny* player, UnitAny* urn,
             int64_t(map->dwPosGameX) + map->dwSizeGameX <= x - 16 ||
             int64_t(map->dwPosGameY) + map->dwSizeGameY <= y - 16) continue;
         tiles.clear();
-        if (Reserve(other, x, y, count, tiles)) return other;
+        if (Reserve(other, x, y, count, tiles, 3, 16, 3, entry)) return other;
     }
     return nullptr;
 }
@@ -1228,8 +1266,17 @@ Room1* ReserveSpawnRoom(Room1* room, UnitAny* player, UnitAny* urn,
 }
 
 namespace ServerMonsters {
-void BeginArrival(void* game, DWORD level, int x, int y) {
-    gArrival = {game, level, x, y};
+bool BeginArrival(void* game, UnitAny* player, Room1* destination, int x, int y,
+    bool combat, std::string& error) {
+    Level* level = destination->pRoom2->pLevel;
+    SpawnFloor floor;
+    if (combat && !floor.Build(player->pAct, level, x, y, error)) {
+        if (error.empty()) error = "missing collision or obstructed landing";
+        return false;
+    }
+    gSpawnFloor = std::move(floor);
+    gArrival = {game, level->dwLevelNo, x, y};
+    return true;
 }
 bool LateMonstersPending() {
     return gLatePending.load(std::memory_order_acquire);
@@ -1305,32 +1352,9 @@ bool PopulateLevelRooms(void* game, UnitAny* player, int expectedLevel,
         !gNaturalTargets[expectedLevel][0].load(std::memory_order_acquire)) {
         error = "configured monster area unavailable"; return false;
     }
-    HMODULE common = GetModuleHandleA("D2Common.dll");
-    const BYTE add[] = {0x8b,0x54,0x24,0x04,0x85,0xd2,0x75,0x1f};
-    const BYTE remove[] = {0x8b,0x4c,0x24,0x04,0x85,0xc9,0x75,0x1f};
-    auto* base = reinterpret_cast<const BYTE*>(common);
-    if (!LabProfile::VerifyCommon(error) || !base ||
-        !Readable(base + 0x3cca0, sizeof(add)) ||
-        !Readable(base + 0x3cbe0, sizeof(remove)) ||
-        memcmp(base + 0x3cca0, add, sizeof(add)) ||
-        memcmp(base + 0x3cbe0, remove, sizeof(remove)) ||
-        GetProcAddress(common, MAKEINTRESOURCEA(10401)) !=
-            reinterpret_cast<FARPROC>(const_cast<BYTE*>(base + 0x3cca0)) ||
-        GetProcAddress(common, MAKEINTRESOURCEA(11099)) !=
-            reinterpret_cast<FARPROC>(const_cast<BYTE*>(base + 0x3cbe0))) {
-        error = "unsupported native room data functions"; return false;
-    }
-    std::array<Room2*, 256> rooms{};
+    std::array<Room2*, 512> rooms{};
     size_t count = 0;
-    for (Room2* room = level->pRoom2First; room; room = room->pRoom2Next) {
-        if (count == rooms.size() || !Valid(room) || room->pLevel != level ||
-            !room->dwSizeX || !room->dwSizeY ||
-            std::find(rooms.begin(), rooms.begin() + count, room) != rooms.begin() + count) {
-            error = "invalid native room catalog"; return false;
-        }
-        rooms[count++] = room;
-    }
-    if (!count) { error = "empty native room catalog"; return false; }
+    if (!RoomCatalog(level, rooms, count, error)) return false;
     gPopulationSweep = true;
     struct ResetSweep { ~ResetSweep() { gPopulationSweep = false; } } reset;
     const int depth = ServerSpawns::CombatRunDepth(game, expectedLevel);
@@ -2207,6 +2231,7 @@ void Clear() {
     gManagedCount = 0;
     gManagedGame = nullptr;
     gArrival = {};
+    gSpawnFloor = {};
     gNaturalGame.store(nullptr, std::memory_order_release);
     {
         std::lock_guard<std::mutex> lock(gNaturalSamplesMutex);
