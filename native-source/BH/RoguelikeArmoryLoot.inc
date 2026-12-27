@@ -33,11 +33,16 @@ int ArmoryChooseBase(const D2ItemDataTbl& bases, const sgptDataTable& records,
     bool weapon, int level, int characterLevel, int depth, DWORD playerClass,
     bool firstRare, std::minstd_rand& random) {
     const int first = weapon ? 0 : bases.nWeaponsTxtRecordCount;
-    const int end = weapon ? bases.nWeaponsTxtRecordCount : first + bases.nArmorTxtRecordCount;
+    const int misc = bases.nWeaponsTxtRecordCount + bases.nArmorTxtRecordCount;
+    const int end = weapon ? bases.nItemsTxtRecordCount : misc;
     int selected = -1, seen = 0;
     bool foundClass = false;
     for (int i = first; i < end; ++i) {
+        if (weapon && i >= bases.nWeaponsTxtRecordCount && i < misc) continue;
         const auto& base = bases.pItemsTxt[i];
+        const bool quiver = i >= misc;
+        if (quiver && (!base.bstackable || base.nType >= records.dwItemsTypeRecs ||
+                !RewardQuiver(bases, records, i, base) || !CurrentQuiverTier(base, level))) continue;
         if (depth >= 50 && base.dwcode != base.dwultracode &&
             (depth >= 90 || base.dwcode != base.dwubercode)) continue;
         if (!RewardQualityAllowed(&bases, &records, i, 6)) continue;
@@ -46,7 +51,7 @@ int ArmoryChooseBase(const D2ItemDataTbl& bases, const sgptDataTable& records,
         if (!matching && (type.nClass != 0xff || foundClass)) continue;
         const bool throwing = weapon && base.bstackable && RoguelikeLoot::ThrowingWeapon({type.szCode, 4});
         if (!RewardBaseRowEligible(base, level, characterLevel, false,
-                RoguelikeLoot::BaseKind::Equipment, throwing)) continue;
+                RoguelikeLoot::BaseKind::Equipment, throwing || quiver)) continue;
         // Roll once on the first eligible match. On a miss keep the ordinary
         // reservoir, including both universal and matching bases.
         if (firstRare && matching) {

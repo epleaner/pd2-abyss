@@ -3216,6 +3216,13 @@ bool RewardQuiver(const D2ItemDataTbl& bases, const sgptDataTable& records,
     const std::string_view type(records.pItemsTypeTxt[base.nType].szCode, 4);
     return type == "bowq" || type == "xboq";
 }
+bool CurrentQuiverTier(const ItemsTxt& row, int itemLevel) {
+    // S14 quivers stop at level 45. Keep one entry per family even
+    // after the equipment floor passes the last upgrade.
+    const DWORD tier = itemLevel >= 45 ? row.dwultracode :
+        itemLevel >= 25 ? row.dwubercode : row.dwnormcode;
+    return row.dwcode == tier;
+}
 struct NamedRewardPool {
     Pending& reward;
     std::minstd_rand& random;
@@ -3395,11 +3402,7 @@ void SelectOrdinaryRewardBases(Pending& reward, const D2ItemDataTbl* bases,
             RoguelikeLoot::ThrowingWeapon({records->pItemsTypeTxt[row.nType].szCode, 4});
         if (!RewardBaseRowEligible(row, itemLevel, playerLevel, starter, kind, quiver || throwing)) continue;
         if (quiver) {
-            // S14 quivers stop at level 45. Keep one entry per family
-            // between upgrades and after the equipment floor passes 45.
-            const DWORD tier = itemLevel >= 45 ? row.dwultracode :
-                itemLevel >= 25 ? row.dwubercode : row.dwnormcode;
-            if (row.dwcode != tier) continue;
+            if (!CurrentQuiverTier(row, itemLevel)) continue;
         } else if (!RewardBaseEligible(*bases, row, base, starter, sockets, kind, charmSize))
             continue;
         const unsigned maximum = sockets ? MaximumNativeSockets(bases, records, base, itemLevel) : 0;
