@@ -191,6 +191,8 @@ inline void ApplyRewardFocus(Roll& roll, RoguelikeLoot::RewardFocus focus,
             }
             break;
         case 400: // Flat physical reduction can absorb every hit, including pets'.
+            if (stat.value < 0) return true;
+            break;
         case 402: // Monster life regeneration.
         case 403: // Monster life leech.
             // Through the last Stygian tier, convert map defenses that can

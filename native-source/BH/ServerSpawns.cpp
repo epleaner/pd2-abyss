@@ -14842,7 +14842,7 @@ void ScaleRoguelikeDamage(void* game, UnitAny* attacker, UnitAny* defender,
     if (!game || runGame.load(std::memory_order_acquire) != game || level < 13 ||
         level > 254 || !zoneSlots[level].configured) return;
     ServerMonsters::FlushLateMonsters(game);
-    if ((!BossZone(zoneSlots[level].kind) && zoneSlots[level].absoluteDepth <= 99) ||
+    if ((!BossZone(zoneSlots[level].kind) && zoneSlots[level].absoluteDepth <= 80) ||
         !attacker || !defender ||
         !Readable(attacker, sizeof(UnitAny)) || !Readable(defender, sizeof(UnitAny)) ||
         !Readable(defender->pPath, sizeof(Path)) ||
@@ -14882,7 +14882,8 @@ void ScaleRoguelikeDamage(void* game, UnitAny* attacker, UnitAny* defender,
         break;
     }
     const auto uber = RoguelikeUber::ForMonster(UberRoot(game, level), owner->dwTxtFileNo);
-    if (!nativeLevel && depth <= 99 && !uber.damageBP) return;
+    const bool twin = RoguelikeInvaders::IsHero(owner->dwTxtFileNo);
+    if (!nativeLevel && depth <= 99 && !uber.damageBP && !twin) return;
     // Physical, fire, lightning, magic, cold, poison rate and burn rate.
     // Duration, drain, stun and other fields are not damage components.
     constexpr size_t components[] = {8, 0x10, 0x1c, 0x20, 0x24, 0x28, 0x14};
@@ -14895,6 +14896,7 @@ void ScaleRoguelikeDamage(void* game, UnitAny* attacker, UnitAny* defender,
                 nativeLevel / 2) / nativeLevel : original;
         if (value > INT_MAX) return;
         scaled[i] = RoguelikeUber::ScaleHit(static_cast<int>(value), depth, uber);
+        if (twin) scaled[i] = RoguelikeInvaders::TwinHit(scaled[i], depth);
         if (value > 0 && depth > 99) {
             hitBefore[i] = static_cast<int>(value);
             hitAfter[i] = scaled[i];
@@ -15707,6 +15709,18 @@ void DrawMonsterDots() {
     for (unsigned i = 0; i < count; ++i)
         DrawMonsterDot(points[i].x, points[i].y);
 }
+// Outside town the client can keep the stash panel active even after
+// walking across the room. Use the normal close path, never drop a held item.
+void CloseDistantStash(int level) {
+    if (level < 13 || level > 254 || !IsGameReady() || !D2CLIENT_GetUIState(UI_STASH)) return;
+    UnitAny* player = D2CLIENT_GetPlayerUnit();
+    if (!PortalArea(player, level) || !player->pInventory || player->pInventory->pCursorItem) return;
+    const DWORD id = runStashIds[level];
+    UnitAny* bank = id ? D2CLIENT_FindServerSideUnit(id, UNIT_OBJECT) : nullptr;
+    if (bank && bank->dwTxtFileNo == kSanctuaryStashClass && bank->pObjectPath &&
+        D2COMMON_GetUnitDistance(player, bank) < 9) return;
+    D2CLIENT_SetUIVar(UI_STASH, 1, 0);
+}
 void SettleRunFrame() {
     RequestAutomaticEntrance();
     PlayAbyssEntryVoice();
@@ -15720,6 +15734,7 @@ void SettleRunFrame() {
     RequestRunAuraPulse();
     const int level = runStage.load(std::memory_order_acquire);
     UpdateArenaPalette(level);
+    CloseDistantStash(level);
     if (runResume.active) {
         RequestServerSettlement();
         return;
