@@ -54,6 +54,17 @@ constexpr EventPreset At(EventPreset preset, Tile plaza) noexcept {
 }
 inline constexpr EventPreset kImbueHall = At(kTowns[3], {90, 45});
 
+// Use the installed campaign floor and its DS1 object anchor. ArenaRoomPresets
+// suppresses the campaign actors; only the torches are created after the clear.
+struct WaypointRoom { EventPreset map; unsigned object; };
+inline constexpr std::array<WaypointRoom, 5> kWaypointRooms{{
+    {{35, 12, 12, 10, 17, 0, "DATA\\GLOBAL\\TILES\\Act1\\Catacomb\\CatNWay.ds1", {29, 29}, 298}, 157},
+    {{66, 16, 16, 17, 191, 0, "DATA\\GLOBAL\\TILES\\Act2\\Tomb\\TombEWaypoint.ds1", {34, 39}, 477}, 156},
+    {{101, 12, 12, 22, 53256, 0, "DATA\\GLOBAL\\TILES\\Act3\\Travincal\\MephNWarp.ds1", {34, 39}, 795}, 324},
+    {At(kTowns[3], {44, 19}), 398},
+    {{129, 16, 16, 34, 3, 0, "DATA\\GLOBAL\\TILES\\Expansion\\BaalLair\\baalNway.ds1", {39, 54}, 1082}, 494},
+}};
+
 // Several shipped DS1s share dimensions but not walkable floor. Centers are in
 // *game subtiles*, chosen on walkable floor with room for the three exits and
 // rigid event shapes. A level of the same size but a different preset is not

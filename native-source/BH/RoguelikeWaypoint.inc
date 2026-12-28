@@ -1,4 +1,4 @@
-// Objects.txt 119 (wp), OperateFn 23. Never open the campaign travel menu
+// All campaign waypoint variants use OperateFn 23. Never open the travel menu
 // or write campaign waypoint bits for an Abyss checkpoint.
 constexpr int kWaypointOperate = 23;
 ContainerOperate stockWaypointOperate = nullptr;
@@ -11,7 +11,7 @@ bool ClearedWaypointBoss(int level) {
 }
 
 int __fastcall OperateWaypoint(ContainerOperation* op, int operation) {
-    if (!op || !op->object || op->game != zoneGame || op->object->dwTxtFileNo != kWaypointClass)
+    if (!op || !op->object || op->game != zoneGame || !IsWaypointClass(op->object->dwTxtFileNo))
         return stockWaypointOperate(op, operation);
     const RunOwnedObject* owner = OwnedContainer(op);
     if (!owner) return stockWaypointOperate(op, operation);
@@ -24,6 +24,9 @@ int __fastcall OperateWaypoint(ContainerOperation* op, int operation) {
         ActivateWaypoint(depth);
         if (waypointDepth != depth) return 0;
         containerChangeMode(op->object, 2);
+        // S14 Sounds.txt object_waypoint_open. We skip the stock operating
+        // animation and travel menu, so play the ignition on the client.
+        pendingPortalSound.store(2642);
     }
     return 1;
 }
@@ -44,6 +47,16 @@ bool AttachWaypointOperator(BYTE* server) {
 Room1* FindWaypointTile(void* game, UnitAny* player, int level, RunTile& tile) {
     Room1* current = D2COMMON_GetRoomFromUnit(player);
     if (!Readable(current, sizeof(Room1)) || !Readable(current->pRoom2, sizeof(Room2))) return nullptr;
+    const auto& zone = zoneSlots[level];
+    if (zone.preset) {
+        Level* area = current->pRoom2->pLevel;
+        tile = {int(area->dwPosX) * 5 + zone.preset->plaza.x,
+                int(area->dwPosY) * 5 + zone.preset->plaza.y};
+        Room2* owner = SummitRoomForTile(area, tile.x / 5, tile.y / 5, runError);
+        return owner && Readable(owner->pRoom1, sizeof(Room1)) &&
+            owner->pRoom1->pRoom2 == owner ? owner->pRoom1 : nullptr;
+    }
+    // Existing v0.8.137 saves still use their original combat floor.
     const RunTile entry{player->pPath->xPos, player->pPath->yPos};
     ChoiceFloor floor;
     if (!BuildChoiceFloor(current->pRoom2->pLevel, entry, floor)) return nullptr;
@@ -83,7 +96,10 @@ bool EnsureWaypoint(void* game, UnitAny* player, int level) {
         !ObservationTelemetry::MatchesContext(runEpoch, game, player)) return false;
     const BYTE* server = reinterpret_cast<const BYTE*>(GetModuleHandleA("D2Game.dll"));
     const BYTE signature[] = {0x83,0xec,0x08,0x56,0x57,0x8b,0xf9};
-    const ObjectTxt* text = D2COMMON_GetObjectTxt(kWaypointClass);
+    const int act = zoneSlots[level].townAct;
+    const DWORD objectClass = act ? RoguelikeSummitGeometry::kWaypointRooms[act - 1].object :
+        kLegacyWaypointClass;
+    const ObjectTxt* text = D2COMMON_GetObjectTxt(objectClass);
     if (!stockWaypointOperate || !containerChangeMode || !server ||
         !Readable(server + 0xE1D90, sizeof(signature)) ||
         memcmp(server + 0xE1D90, signature, sizeof(signature)) ||
@@ -94,11 +110,11 @@ bool EnsureWaypoint(void* game, UnitAny* player, int level) {
     if (!room) return false;
     // The exits may already be live. Unlike Summit event setup, never roll
     // back the other objects in this room on a waypoint placement failure.
-    UnitAny* object = ConstructSummitContainer(server + 0xE1D90, game, room, kWaypointClass, tile.x, tile.y);
+    UnitAny* object = ConstructSummitContainer(server + 0xE1D90, game, room, objectClass, tile.x, tile.y);
     if (!object) return false;
     if (!Readable(object, sizeof(UnitAny)) || object->dwType != UNIT_OBJECT ||
-        object->dwTxtFileNo != kWaypointClass || !object->dwUnitId ||
-        FindServerObject(game, object->dwUnitId, kWaypointClass) != object) {
+        object->dwTxtFileNo != objectClass || !object->dwUnitId ||
+        FindServerObject(game, object->dwUnitId, objectClass) != object) {
         runError = "waypoint constructor returned an unauthenticated unit";
         return false;
     }
@@ -111,6 +127,13 @@ bool EnsureWaypoint(void* game, UnitAny* player, int level) {
         return false;
     }
     waypointObjectId = id;
+    ChoiceName name{player->dwUnitId, level, runEpoch, {}};
+    swprintf_s(name.text, L"\x00ff" L"c5Depth %d\x00ff" L"c0\n\x00ff" L"c3Waypoint\x00ff" L"c0",
+        zoneSlots[level].absoluteDepth);
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        choiceNames[id] = std::move(name);
+    }
     const int desiredMode = waypointDepth == zoneSlots[level].absoluteDepth ? 2 : 0;
     if (object->dwMode != desiredMode) containerChangeMode(object, desiredMode);
     return true;

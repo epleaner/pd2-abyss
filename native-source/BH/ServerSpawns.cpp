@@ -165,6 +165,7 @@ struct Pending {
         bool bossDeathLootPaid = false;
         bool bossRewardsPaid = false;
         bool waypointBoss = false;
+        int waypointAct = 0;
         int lootScaleBP = 0;
         bool legacySummit = false; // Only an existing optional-event route may retain the old Summit.
         int absoluteDepth = 0;
@@ -797,7 +798,13 @@ constexpr DWORD kEvilUrnClass = 466;
 bool AttachEvilUrnOperator(BYTE* server);
 constexpr DWORD kImbueAltarClass = 376;
 bool AttachImbueAltarOperator(BYTE* server);
-constexpr DWORD kWaypointClass = 119;
+constexpr DWORD kLegacyWaypointClass = 119;
+bool IsWaypointClass(DWORD id) {
+    if (id == kLegacyWaypointClass) return true;
+    for (const auto& room : RoguelikeSummitGeometry::kWaypointRooms)
+        if (id == room.object) return true;
+    return false;
+}
 bool AttachWaypointOperator(BYTE* server);
 DWORD waypointObjectId = 0; // Server-thread only, scoped to the current cleared room.
 void ResetWaypointObject() { waypointObjectId = 0; }
@@ -807,7 +814,8 @@ bool AttachTreasureTowerCasts(BYTE* server, BYTE* client);
 wchar_t* __cdecl NamedChoice(UnitAny* unit) {
     if (!unit || !Readable(unit, sizeof(UnitAny)) || unit->dwType != UNIT_OBJECT ||
         (unit->dwTxtFileNo != 60 && unit->dwTxtFileNo != 193 &&
-         unit->dwTxtFileNo != kImbueAltarClass && unit->dwTxtFileNo != kMalusClass)) return nullptr;
+         unit->dwTxtFileNo != kImbueAltarClass && unit->dwTxtFileNo != kMalusClass &&
+         !IsWaypointClass(unit->dwTxtFileNo))) return nullptr;
     UnitAny* player = D2CLIENT_GetPlayerUnit();
     if (!player || !Readable(player, sizeof(UnitAny)) || player->dwType != UNIT_PLAYER ||
         !Readable(player->pPath, sizeof(Path)) ||
@@ -847,6 +855,29 @@ __declspec(naked) wchar_t* UnitNameHook() {
     original:
         pop eax
         jmp dword ptr [originalUnitName]
+    }
+}
+// The stock waypoint branch appends the campaign area after the unit name.
+// Only replace that composition for a registered checkpoint in this epoch.
+void* originalWaypointHover = nullptr;
+BYTE* waypointDraw = nullptr;
+bool __cdecl CopyWaypointHover(UnitAny* unit, wchar_t* output) {
+    const wchar_t* text = NamedChoice(unit);
+    return text && wcscpy_s(output, 0xF8, text) == 0;
+}
+__declspec(naked) void WaypointHoverHook() {
+    __asm {
+        lea edx, [esp + 428h]
+        push edx
+        push ebp
+        call CopyWaypointHover
+        add esp, 8
+        test al, al
+        jz original
+        jmp dword ptr [waypointDraw]
+    original:
+        mov eax, ebp
+        jmp dword ptr [originalWaypointHover]
     }
 }
 // Portal-special hover at C1085 resolves the destination byte through
@@ -2244,6 +2275,15 @@ bool InstallChoiceNames(std::string& error) {
     if (memcmp(hover + sizeof(call), after, sizeof(after))) {
         error = "pinned S13 client hover following bytes changed"; return false;
     }
+    const BYTE waypointCall[] = {0xe8,0x31,0x4c,0xfe,0xff,0x55,0x8b,0xf0};
+    const BYTE waypointBuffer[] = {0x8d,0x8c,0x24,0x34,0x04,0x00,0x00,0xe8};
+    if (!Readable(client + 0xC115A, 0x98) ||
+        memcmp(client + 0xC115A, waypointCall, sizeof(waypointCall)) ||
+        memcmp(client + 0xC11E5, waypointBuffer, sizeof(waypointBuffer))) {
+        error = "unrecognized waypoint hover renderer"; return false;
+    }
+    originalWaypointHover = client + 0xC115A;
+    waypointDraw = client + 0xC11D2;
     originalHoverCall = hover;
     hoverAfterCall = hover + sizeof(call);
     originalUnitName = getter;
@@ -2299,6 +2339,7 @@ bool InstallChoiceNames(std::string& error) {
         (originalEntryBanner && DetourAttach(reinterpret_cast<void**>(&originalEntryBanner),
             reinterpret_cast<void*>(AbyssEntryBanner)) != NO_ERROR) ||
         DetourAttach(&originalHoverCall, reinterpret_cast<void*>(PortalHoverHook)) != NO_ERROR ||
+        DetourAttach(&originalWaypointHover, reinterpret_cast<void*>(WaypointHoverHook)) != NO_ERROR ||
         DetourAttach(reinterpret_cast<void**>(&originalTreasureClassRoll),
             reinterpret_cast<void*>(TreasureClassRollHook)) != NO_ERROR ||
         DetourAttach(reinterpret_cast<void**>(&originalEventPortal),
@@ -5574,6 +5615,8 @@ bool NeedsExtendedSlot(Pending::ZoneKind kind) {
 }
 const RoguelikeSummitGeometry::EventPreset* EventMap(const Pending::Zone& zone) {
     using namespace RoguelikeSummitGeometry;
+    if (zone.waypointBoss && zone.waypointAct >= 1 && zone.waypointAct <= 5)
+        return &kWaypointRooms[zone.waypointAct - 1].map;
     using Kind = Pending::ZoneKind;
     switch (zone.kind) {
     case Kind::Merchant: return zone.marketAct >= 1 && zone.marketAct <= 5 ? &kTowns[zone.marketAct - 1] : nullptr;
@@ -5627,7 +5670,9 @@ bool PrepareEventMap(const sgptDataTable& table, DWORD level,
     std::fill_n(def.begin() + 0x48 / 4, 8, 0);
     std::copy_n(source + 0x68 / 4, 8, def.begin() + 0x68 / 4);
     def[0x88 / 4] = source[0x88 / 4]; // ambient light
-    if (spec.level == RoguelikeSummitGeometry::kBarracks.level)
+    if (spec.level == RoguelikeSummitGeometry::kBarracks.level ||
+        std::any_of(RoguelikeSummitGeometry::kWaypointRooms.begin(),
+            RoguelikeSummitGeometry::kWaypointRooms.end(), [&](const auto& wp) { return &wp.map == &spec; }))
         def[0x88 / 4] = (def[0x88 / 4] & 0xffffff00u) | 112u;
     def[0x98 / 4] = source[0x98 / 4]; // LOS
     auto& preset = binding.activePreset;
@@ -7915,8 +7960,15 @@ bool PrepareEventRoom(UnitAny* player, ActMisc* misc, int level, ZoneSlot& zone,
     }
     const RunTile plaza{int(area->dwPosX) * 5 + town.plaza.x,
                         int(area->dwPosY) * 5 + town.plaza.y};
-    if (AcquireSummitRoom(misc->pAct, level, area, plaza.x / 5, plaza.y / 5, zone, room, error) &&
-        FindSummitLanding(room, plaza, landing)) return true;
+    if (AcquireSummitRoom(misc->pAct, level, area, plaza.x / 5, plaza.y / 5, zone, room, error)) {
+        if (zone.waypointBoss) {
+            for (RunTile offset : {RunTile{4, -4}, RunTile{-4, 4}, RunTile{5, 0}, RunTile{0, 5},
+                    RunTile{-5, 0}, RunTile{0, -5}})
+                if (FindSummitLanding(room, {plaza.x + offset.x, plaza.y + offset.y}, landing))
+                    return true;
+        }
+        if (FindSummitLanding(room, plaza, landing)) return true;
+    }
     if (error.empty()) error = "event plaza has no walkable landing";
     AppendForgeLeaseReleaseError(zone, error);
     return false;
@@ -8272,9 +8324,20 @@ unsigned PlanClearChoices(Room1* current, UnitAny* player, RunLayout& layout,
         !Readable(current->pRoom2, sizeof(Room2)) ||
         !Readable(current->pRoom2->pLevel, sizeof(Level))) return 0;
     const RunTile entry{player->pPath->xPos, player->pPath->yPos};
+    const Level* area = current->pRoom2->pLevel;
+    const auto* platform = area->dwLevelNo < zoneSlots.size() && zoneSlots[area->dwLevelNo].waypointBoss ?
+        zoneSlots[area->dwLevelNo].preset : nullptr;
+    const auto allowed = [&](RunTile tile) {
+        if (!PortalInView(entry, tile)) return false;
+        if (!platform) return true;
+        // A portal extends upward from its base. Reserve the platform in
+        // projected screen space, not just the tiles under the two torches.
+        const int dx = tile.x - int(area->dwPosX) * 5 - platform->plaza.x;
+        const int dy = tile.y - int(area->dwPosY) * 5 - platform->plaza.y;
+        return std::abs(dx - dy) >= 10 || dx + dy <= -8 || dx + dy >= 19;
+    };
     const auto visible = [&](const RunLayout& plan) {
-        return std::all_of(plan.portals.begin(), plan.portals.end(),
-            [&](RunTile tile) { return PortalInView(entry, tile); });
+        return std::all_of(plan.portals.begin(), plan.portals.end(), allowed);
     };
     // Keep the exits certified with the formation, even when one is off screen.
     if (fixedExits && !preferred) return 0;
@@ -8300,7 +8363,7 @@ unsigned PlanClearChoices(Room1* current, UnitAny* player, RunLayout& layout,
     unsigned count = 0;
     for (size_t cell : cells) {
         const RunTile tile = floor.Tile(cell);
-        if (!PortalInView(entry, tile) || RunTileDistance(entry, tile) <= 2 ||
+        if (!allowed(tile) || RunTileDistance(entry, tile) <= 2 ||
             std::any_of(layout.portals.begin(), layout.portals.begin() + count,
                 [&](RunTile other) { return RunTileDistance(tile, other) < 5; })) continue;
         const auto& room = floor.rooms[floor.owners[cell] - 1];
@@ -8838,7 +8901,7 @@ bool RollbackForgeObjects(void* game, UnitAny* player, int level,
     return complete;
 }
 bool RunObjectClass(DWORD id) {
-    return id == 60 || id == 193 || id == kWaypointClass || id == kImbueAltarClass ||
+    return id == 60 || id == 193 || IsWaypointClass(id) || id == kImbueAltarClass ||
         id == kMalusClass || id == kEvilUrnClass || IsArmoryRackClass(id);
 }
 bool RecordRunOwnedObject(void* game, UnitAny* player, UnitAny* unit, int area) {
@@ -9067,7 +9130,7 @@ bool ReleaseSelectedTarget(UnitAny* player) {
 }
 void ForgetRunOwnedObjectAt(size_t index) {
     if (index >= runOwnedObjectCount) return;
-    if (runOwnedObjects[index].classId == kWaypointClass) ResetWaypointObject();
+    if (IsWaypointClass(runOwnedObjects[index].classId)) ResetWaypointObject();
     for (size_t next = index + 1; next < runOwnedObjectCount; ++next)
         runOwnedObjects[next - 1] = runOwnedObjects[next];
     runOwnedObjects[--runOwnedObjectCount] = {};
@@ -12226,6 +12289,7 @@ json ZoneSnapshot(const Pending::Zone& zone, bool cleared,
         result["boss_third"] = zone.bossFormation.third;
     }
     if (!zone.encounter.is_null()) result["lab_encounter"] = zone.encounter;
+    if (zone.waypointAct) result["waypoint_act"] = zone.waypointAct;
     if (zone.kind == Pending::ZoneKind::Merchant) {
         result["market_act"] = zone.marketAct;
         result["essence_stocked"] = zone.essenceStocked;
@@ -12515,6 +12579,8 @@ bool ReadZoneSnapshot(const json& value, int expectedLevel, int legacyDepth,
         if (zone.waypointBoss && (!WaypointMilestone(zone.absoluteDepth) ||
             zone.kind != Pending::ZoneKind::Boss)) return false;
     }
+    if (value.contains("waypoint_act") && (!zone.waypointBoss || level < 138 ||
+        !SnapshotInteger(value, "waypoint_act", 1, 5, zone.waypointAct))) return false;
     cleared = value["cleared"].get<bool>();
     // A noncombat clear means entry progress. Its remaining actors and exits
     // still need reconstruction from the saved per-claim ledgers.
@@ -12971,6 +13037,7 @@ bool SaveRunSnapshot(void* game, UnitAny* player, std::string& error, bool liveS
         zone.bossDeathLootPaid = slot.bossDeathLootPaid;
         zone.bossRewardsPaid = slot.bossRewardsPaid;
         zone.waypointBoss = slot.waypointBoss;
+        if (slot.waypointBoss) zone.waypointAct = slot.townAct;
         zone.lootScaleBP = slot.lootScaleBP;
         zone.replayCombat = !runCleared[to] && (slot.replayCombat || slot.killedHostile);
         zone.secondOtherShrine = slot.secondOtherShrine;
@@ -14759,6 +14826,8 @@ RoguelikeProgression::OfferArenas AvailableOfferArenas(UnitAny* player,
             Pending::Zone installed{};
             installed.kind = slot.kind;
             installed.marketAct = slot.townAct;
+            installed.waypointBoss = slot.waypointBoss;
+            if (slot.waypointBoss) installed.waypointAct = slot.townAct;
             available = available && reusable && layouts && layouts->eventPreset[target] &&
                 EventMap(installed) == slot.preset;
         } else if (!available) continue;
@@ -14777,6 +14846,7 @@ RoguelikeProgression::OfferArenas AvailableOfferArenas(UnitAny* player,
     for (const auto* preset : {&kImbueHall, &kBarracks})
         pool.ReserveEventHost(*preset, true);
     for (const auto& town : kTowns) pool.ReserveEventHost(town, false);
+    for (const auto& room : kWaypointRooms) pool.ReserveWaypointHost(room.map);
     return pool;
 }
 bool TestEventDestinationAvailable(UnitAny* player, const Pending::Zone& zone) {
@@ -14824,7 +14894,7 @@ int TakeZoneArena(RoguelikeProgression::OfferArenas& pool,
         (zone.kind == Pending::ZoneKind::Monster &&
             RoguelikePortalLabels::IsSparseDensity(zone.density));
     const bool combat = usage == ArenaUsage::Combat || usage == ArenaUsage::SpaciousCombat;
-    return pool.TakeLayout(combat ? (themed ? sourceAct : 0u) : 5u,
+    return pool.TakeLayout(combat && !preset ? (themed ? sourceAct : 0u) : 5u,
         random, preferCompact, usage, preset);
 }
 
@@ -14921,6 +14991,11 @@ void RollForwardOffers(void* game, int level, unsigned choiceCount, bool threeEx
             if (!plannedCount) runError = "stock map-affix roll failed: " + rollError;
             break;
         }
+        if (waypointBoss) {
+            zone.waypointBoss = true;
+            zone.waypointAct = sourceAct < 5 ? int(sourceAct + 1) :
+                std::uniform_int_distribution<int>(1, 5)(random);
+        }
         int target = 0;
         if (forgeOffered && index == forgeIndex && (firstForge || !BossZone(zone.kind))) {
             target = TakeZoneArena(pool, forgeOfferZone, themed, sourceAct, random);
@@ -14950,7 +15025,6 @@ void RollForwardOffers(void* game, int level, unsigned choiceCount, bool threeEx
         }
         zone.level = target;
         zone.absoluteDepth = absoluteDepth;
-        zone.waypointBoss = waypointBoss;
         if (BossZone(zone.kind) && !threeExits && !firstForge && !marketFloor) {
             offers[0] = zone;
             plannedCount = 1;

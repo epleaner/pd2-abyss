@@ -116,6 +116,20 @@ public:
         }
         if (host) host->preset = &preset;
     }
+    // Keep one fresh extended host per missing waypoint room. A second host
+    // is needed only when dying in the same act as the active checkpoint.
+    void ReserveWaypointHost(const RoguelikeSummitGeometry::EventPreset& preset) {
+        if (!HasForwardArenas(4)) return;
+        ArenaSlot* host = nullptr;
+        for (std::size_t i = 0; i < count_; ++i) {
+            auto& slot = slots_[i];
+            if (slot.preset == &preset && slot.level) return;
+            if (slot.level < 138 || slot.visit != ArenaVisit::Fresh || slot.preset ||
+                slot.summit || slot.tinyEncounter || slot.smallEncounter) continue;
+            if (!host || (host->tiny && !slot.tiny)) host = &slot;
+        }
+        if (host) host->preset = &preset;
+    }
     unsigned AvailableActs() const {
         unsigned acts = 0;
         for (std::size_t i = 0; i < count_; ++i)
