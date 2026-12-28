@@ -1307,6 +1307,46 @@ __declspec(naked) void MonsterHealHook() {
 // restores this row's unique bit; it needs neither a map ID nor an event.
 using GheedUnique = UnitAny* (__fastcall*)(void*, UnitAny*, int, int, int, int, int);
 GheedUnique createGheedUnique = nullptr;
+void AbyssTrace(const char* event, UnitAny* player, const std::string& reason = {},
+    bool suppressRepeat = true);
+UnitAny* FindServerMonster(void* game, DWORD id);
+using MarketBuy = int (__fastcall*)(void*, UnitAny*, BYTE*, int);
+MarketBuy originalMarketBuy = nullptr;
+// The stock-copy callback runs only AFTER native price and funds checks.
+// Observe the enclosing request so refusals before copy are visible too.
+static thread_local const char* gheedStage = nullptr;
+int __fastcall MarketBuyHook(void* game, UnitAny* player, BYTE* packet, int size) {
+    if (size != 17 || !packet || packet[0] != 0x32 || !player || player != runPlayer ||
+        !game || game != runGame.load() || !MarketActive(runStage.load()))
+        return originalMarketBuy(game, player, packet, size);
+    DWORD npcId, stockId, flags, price;
+    memcpy(&npcId, packet + 1, 4);
+    memcpy(&stockId, packet + 5, 4);
+    memcpy(&flags, packet + 9, 4);
+    memcpy(&price, packet + 13, 4);
+    const int slot = gheedQuotes.Find(stockId);
+    if (slot < 0) {
+        UnitAny* npc = FindServerMonster(game, npcId);
+        if (!npc || npc->dwTxtFileNo != RoguelikeGheed::kVendor)
+            return originalMarketBuy(game, player, packet, size);
+    }
+    const DWORD pocket = D2COMMON_GetUnitStat(player, STAT_GOLD, 0);
+    const DWORD bank = D2COMMON_GetUnitStat(player, STAT_GOLDBANK, 0);
+    const bool cursor = player->pInventory && player->pInventory->pCursorItem;
+    const char* previous = gheedStage;
+    gheedStage = "before_copy";
+    const int result = originalMarketBuy(game, player, packet, size);
+    const char* stage = gheedStage;
+    gheedStage = previous;
+    char detail[224];
+    snprintf(detail, sizeof(detail),
+        "%s npc=%lu stock=%lu slot=%d flags=%lx price=%lu cursor=%d gold=%lu/%lu after=%lu/%lu result=%d",
+        stage, npcId, stockId, slot, flags, price, int(cursor), pocket, bank,
+        DWORD(D2COMMON_GetUnitStat(player, STAT_GOLD, 0)),
+        DWORD(D2COMMON_GetUnitStat(player, STAT_GOLDBANK, 0)), result);
+    AbyssTrace("gheed.buy", player, detail, false);
+    return result;
+}
 void* originalGheedCopy = nullptr;
 void* gheedCopyNext = nullptr;
 void* originalGheedCommit = nullptr;
@@ -1338,29 +1378,40 @@ UnitAny* __stdcall GheedPurchase(void* game, UnitAny* player, UnitAny* npc,
     if (!npc || npc->dwTxtFileNo != RoguelikeGheed::kVendor ||
         !MarketStockCall(game, npc))
         return reinterpret_cast<UnitAny*>(-1); // ordinary native duplication
-    if (player != runPlayer || transaction || price != RoguelikeGheed::kPrice ||
-        gheedQuotes.Find(stock->dwUnitId) < 0 || !stock->pItemData ||
-        stock->pItemData->pOwnerInventory != npc->pInventory) return nullptr;
+    const auto reject = [](const char* reason) -> UnitAny* {
+        if (gheedStage) gheedStage = reason;
+        return nullptr;
+    };
+    if (player != runPlayer) return reject("wrong_player");
+    if (transaction) return reject("transaction_mode");
+    if (price != RoguelikeGheed::kPrice) return reject("price_mismatch");
+    if (!stock || gheedQuotes.Find(stock->dwUnitId) < 0) return reject("missing_quote");
+    if (!stock->pItemData || stock->pItemData->pOwnerInventory != npc->pInventory)
+        return reject("stock_owner");
     const auto* base = D2COMMON_GetItemText(stock->dwTxtFileNo);
     const auto* records = Tables();
     DWORD* seed = MarketStoreSeed(game);
     const unsigned tiers = RoguelikeGheed::TierCount(MarketStockDepth());
-    if (!base || !GheedUniqueTable(records) || !seed || !tiers) return nullptr;
+    if (!base) return reject("missing_base");
+    if (!GheedUniqueTable(records)) return reject("unique_table");
+    if (!seed) return reject("missing_seed");
+    if (!tiers) return reject("invalid_depth");
     const DWORD codes[] = {base->dwcode, base->dwubercode, base->dwultracode};
     const DWORD code = codes[tiers == 1 ? 0 : MarketNativeRandom(seed, 0, tiers)];
     const int row = RoguelikeGheed::SelectUnique(records->pUniqueItemsTxt,
         records->dwUniqItemsRecs, code, [seed](int limit) {
             return MarketNativeRandom(seed, 0, limit);
         });
-    if (row < 0) return nullptr;
+    if (row < 0) return reject("no_eligible_unique");
     UnitAny* item = createGheedUnique(game, npc, row, 99, ITEM_MODE_ON_CURSOR, 0, 1);
-    if (!item) return nullptr;
+    if (!item) return reject("creation_failed");
     const auto* actual = D2COMMON_GetItemText(item->dwTxtFileNo);
     if (!actual || actual->dwcode != code || !item->pItemData ||
         item->pItemData->dwQuality != 7 || item->pItemData->dwFileIndex != static_cast<DWORD>(row)) {
         DiscardGheedItem(game, item);
-        return nullptr;
+        return reject("unexpected_unique");
     }
+    if (gheedStage) gheedStage = "created_not_placed";
     D2COMMON_SetItemFlag(item, 0x2000, FALSE);
     D2COMMON_SetItemFlag(item, ITEM_IDENTIFIED, FALSE);
     return item;
@@ -1392,6 +1443,7 @@ void __stdcall CommitGheedPurchase(UnitAny* stock) {
     AbyssTelemetry::Outcome(AbyssTelemetry::MarketBuy, slot + 1);
     gheedQuotes.Consume(stock->dwUnitId, zoneSlots[area].gheedSold);
     UberMarket::Commit(zoneSlots[area].uberOffer, stock->dwUnitId);
+    if (gheedStage) gheedStage = "placed";
 }
 // BEC6D is reached only after placement succeeds. [esp+10h] is the
 // original offer, still alive before PD2's +385220 removal callback.
@@ -1432,6 +1484,10 @@ void __stdcall StockFillHook(void* game, UnitAny* player, UnitAny* npc,
     const bool ready = npc->dwTxtFileNo == RoguelikeGheed::kVendor ?
         filled : marketEquipmentDiagnostic.totalPlaced != 0;
     RecordMarketFill(trade, ready, tick);
+    if (npc->dwTxtFileNo == RoguelikeGheed::kVendor)
+        AbyssTrace("gheed.stock", player, "npc=" + std::to_string(npc->dwUnitId) +
+            " count=" + std::to_string(marketEquipmentDiagnostic.totalPlaced) +
+            " status=" + marketEquipmentDiagnostic.status, false);
 }
 // S14 D2Game+12380 applies treasure-class multipliers and Gold Find *after*
 // the item constructor. Keep only newly rolled piles until that call returns,
@@ -2013,6 +2069,7 @@ bool InstallChoiceNames(std::string& error) {
     }
     const BYTE factory[] = {0x55,0x8b,0xec,0x81,0xec,0xb8,0,0,0};
     const BYTE factoryEnd[] = {0x8b,0xe5,0x5d,0xc2,0x14,0};
+    const BYTE buyEntry[] = {0x83,0x7c,0x24,0x08,0x11,0x56,0x8b,0xf2,0x8b,0xd1,0x74,0x09};
     const BYTE duplicate[] = {0x6a,1,0x89,0x44,0x24,0x2c,0x8b,0x44,0x24,0x44,
         0x56,0xe8,0xd0,0x1c,0xf5,0xff,0x8b,0xf8,0x85,0xff};
     const BYTE placed[] = {0x0f,0xb7,0x44,0x24,0x50,0x50,0x8b,0x44,0x24,0x4c,
@@ -2023,6 +2080,7 @@ bool InstallChoiceNames(std::string& error) {
     };
     if (!matchesGheed(pricing + 0x384240, factory) ||
         !matchesGheed(pricing + 0x384439, factoryEnd) ||
+        !matchesGheed(gameImage + 0xCF220, buyEntry) ||
         !matchesGheed(gameImage + 0xBEB00, duplicate) ||
         !matchesGheed(gameImage + 0xBEC6D, placed) ||
         !matchesGheed(gameImage + 0xEE70, discard)) {
@@ -2053,6 +2111,7 @@ bool InstallChoiceNames(std::string& error) {
         error = "unrecognized S14 monster percentage heal";
         return false;
     }
+    originalMarketBuy = reinterpret_cast<MarketBuy>(gameImage + 0xCF220);
     originalGheedCopy = gameImage + 0xBEB06;
     gheedCopyNext = gameImage + 0xBEB10;
     originalGheedCommit = gameImage + 0xBEC6D;
@@ -2256,6 +2315,7 @@ bool InstallChoiceNames(std::string& error) {
         !AttachMalusOperator(gameImage) ||
         !AttachTreasureTowerCasts(gameImage, client) ||
         DetourAttach(&originalMonsterHeal, reinterpret_cast<void*>(MonsterHealHook)) != NO_ERROR ||
+        DetourAttach(reinterpret_cast<void**>(&originalMarketBuy), reinterpret_cast<void*>(MarketBuyHook)) != NO_ERROR ||
         DetourAttach(&originalGheedCopy, reinterpret_cast<void*>(GheedCopyHook)) != NO_ERROR ||
         DetourAttach(&originalGheedCommit, reinterpret_cast<void*>(GheedCommitHook)) != NO_ERROR ||
         DetourAttach(reinterpret_cast<void**>(&originalMarketPrice), reinterpret_cast<void*>(MarketPriceHook)) != NO_ERROR ||
@@ -3082,6 +3142,8 @@ bool FillGheedStock(void* game, UnitAny* npc, int playerClass) {
         if (!stock->pItemData || stock->pItemData->pOwnerInventory != npc->pInventory)
             return MarketEquipmentFailure("gheed_owner_mismatch");
         gheedQuotes.ids[i].store(stock->dwUnitId, std::memory_order_release);
+        AbyssTrace("gheed.offer", runPlayer, "stock=" + std::to_string(stock->dwUnitId) +
+            " slot=" + std::to_string(i) + " base=" + std::to_string(stock->dwTxtFileNo), false);
         ++marketEquipmentDiagnostic.totalPlaced;
     }
     marketEquipmentDiagnostic.status = "completed";
@@ -11919,7 +11981,7 @@ bool GameDirectory(std::string& directory) {
 }
 // Local only. Never record names, paths, item contents or the route document.
 // Reject links and unrelated files before compacting the oldest half.
-void AppendDeathLog(const char* line, DWORD length) {
+void AppendAbyssLog(const char* line, DWORD length) {
     std::string directory;
     if (!GameDirectory(directory)) return;
     HANDLE file = CreateFileA((directory + "abyss-debug.log").c_str(),
@@ -11952,7 +12014,7 @@ void AppendDeathLog(const char* line, DWORD length) {
     }
     CloseHandle(file);
 }
-void DeathTrace(const char* event, UnitAny* player, const std::string& reason = {}) {
+void AbyssTrace(const char* event, UnitAny* player, const std::string& reason, bool suppressRepeat) {
     // Rejected preflights can repeat every frame until the player exits.
     static std::mutex traceMutex;
     static std::string previous;
@@ -11961,12 +12023,12 @@ void DeathTrace(const char* event, UnitAny* player, const std::string& reason = 
     const int depth = area >= 13 && area <= 254 ? zoneSlots[area].absoluteDepth : 0;
     char detail[512];
     snprintf(detail, sizeof(detail),
-        "%s run=%llu area=%d depth=%d waypoint=%d pending=%d handled=%d class=%d mode=%d level=%d %.180s",
+        "%s run=%llu area=%d depth=%d waypoint=%d pending=%d handled=%d class=%d mode=%d level=%d %.224s",
         event, static_cast<unsigned long long>(runActiveSerial), area, depth, waypointDepth,
         int(runDeathPending.load()), int(runDeathHandled.load()),
         player ? int(player->dwTxtFileNo) : -1, player ? int(player->dwMode) : -1,
         player ? int(D2COMMON_GetUnitStat(player, STAT_LEVEL, 0)) : -1, reason.c_str());
-    if (previous == detail) return;
+    if (suppressRepeat && previous == detail) return;
     previous = detail;
     SYSTEMTIME now{};
     GetSystemTime(&now);
@@ -11975,7 +12037,7 @@ void DeathTrace(const char* event, UnitAny* player, const std::string& reason = 
         "Abyss %04u-%02u-%02uT%02u:%02u:%02u.%03uZ pid=%lu %s\r\n",
         now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute, now.wSecond,
         now.wMilliseconds, GetCurrentProcessId(), detail);
-    if (length > 0 && length < sizeof(line)) AppendDeathLog(line, static_cast<DWORD>(length));
+    if (length > 0 && length < sizeof(line)) AppendAbyssLog(line, static_cast<DWORD>(length));
 }
 bool RunSnapshotPath(const std::string& character, std::string& path) {
     std::string directory;
@@ -13125,19 +13187,19 @@ json StartTownRun(void* game, UnitAny* player, bool automatic = false) {
     }
     std::shared_ptr<RunResumeState> saved;
     if (!LoadRunSnapshot(player, saved, error)) {
-        DeathTrace("town.route_unavailable", player);
+        AbyssTrace("town.route_unavailable", player);
         return Failure("saved route snapshot unavailable: " + error);
     }
-    DeathTrace(saved ? "town.saved_route" : "town.no_route", player,
+    AbyssTrace(saved ? "town.saved_route" : "town.no_route", player,
         saved ? "saved_waypoint=" + std::to_string(saved->waypointDepth) : "");
     if (saved) {
         bool recovered = false;
         const bool waypoint = saved->waypointDepth != 0;
         if (!ServerSpawns::RecoverSavedCorpse(game, player, waypoint, recovered, error)) {
-            DeathTrace("recovery.failed", player, error);
+            AbyssTrace("recovery.failed", player, error);
             return Failure("saved death recovery failed: " + error);
         }
-        if (recovered) DeathTrace(waypoint ? "recovery.waypoint" : "recovery.reset", player);
+        if (recovered) AbyssTrace(waypoint ? "recovery.waypoint" : "recovery.reset", player);
         if (recovered && !waypoint) saved.reset();
         else if (recovered && !saved->waypointPending && !saved->waypointCorpse) {
             if (!PrepareWaypointResume(*saved, error))
@@ -15593,7 +15655,7 @@ void OnNaturalKill(void* game, UnitAny* defender) {
         (defender->dwMode == PLAYER_MODE_DEATH || defender->dwMode == PLAYER_MODE_DEAD)) {
         if (CharacterState::GetDeathMode(defender) == CharacterState::DeathMode::Softcore)
             runDeathPending.store(true, std::memory_order_release);
-        DeathTrace("kill", defender);
+        AbyssTrace("kill", defender);
         return;
     }
     if (runGame.load(std::memory_order_acquire) != game || !game || !runPlayer ||
@@ -16350,7 +16412,7 @@ void RestoreRoguelikeZones(bool saveSnapshot) {
     }
     void* previousGame = runGame.load(std::memory_order_acquire);
     UnitAny* previousPlayer = runPlayer;
-    if (previousGame) DeathTrace(saveSnapshot ? "session.exit" : "reset.cleanup", nullptr);
+    if (previousGame) AbyssTrace(saveSnapshot ? "session.exit" : "reset.cleanup", nullptr);
     if (!saveSnapshot) RestoreDeathRegions(previousGame);
     if (!ClearRunAuraSkill(previousGame, previousPlayer)) {
         OutputDebugStringA("Roguelike game teardown could not verify temporary aura skill cleanup\n");
@@ -16660,11 +16722,17 @@ bool InspectOwnedDeathItems(UnitAny* owner, UnitAny* player,
             data->ItemLocation == STORAGE_NULL;
         const bool held = cursor && current->dwMode == ITEM_MODE_ON_CURSOR &&
             data->ItemLocation != STORAGE_STASH;
-        if (!(storage || equipment || belt || held) ||
-            !InspectSocketTree(current, inventory, plan, 0, error)) {
-            if (error.empty()) error = "unsupported death item location";
+        if (!(storage || equipment || belt || held)) {
+            char detail[192];
+            snprintf(detail, sizeof(detail),
+                "unsupported death item location owner=%s base=%lu mode=%lu node=%u storage=%u body=%u cursor=%d",
+                owner == player ? "player" : "corpse", DWORD(current->dwTxtFileNo),
+                DWORD(current->dwMode), unsigned(data->NodePage), unsigned(data->ItemLocation),
+                unsigned(data->BodyLocation), int(cursor));
+            error = detail;
             return false;
         }
+        if (!InspectSocketTree(current, inventory, plan, 0, error)) return false;
         plan.items.push_back({owner,current});
         return true;
     };
@@ -16934,7 +17002,7 @@ bool RecoverSavedCorpse(void* game, UnitAny* player, bool waypoint, bool& recove
         return false;
     }
     if (!bound.firstCorpse(player->pInventory)) return true;
-    DeathTrace("recovery.corpse_node", player);
+    AbyssTrace("recovery.corpse_node", player);
     DeathPlan plan;
     if (!PlanDeathItems(bound, game, player, plan, error)) return false;
     if (std::none_of(plan.items.begin(), plan.items.end(),
@@ -17006,7 +17074,7 @@ void HandleRunDeath(bool exiting) {
         if (lastRun != runActiveSerial) lastBody = -1;
         lastRun = runActiveSerial;
         lastState = state;
-        DeathTrace(exiting ? "exit.death_check" : returned ? "town.return" :
+        AbyssTrace(exiting ? "exit.death_check" : returned ? "town.return" :
             dead ? "dead" : "dying", player);
     }
     if ((returned || dead) && !runDeathHandled.load() &&
@@ -17021,12 +17089,12 @@ void HandleRunDeath(bool exiting) {
                 return true;
             }, why)) {
             if (body != lastBody) {
-                DeathTrace(body == 2 ? "corpse.loaded" : lastBody == 2 ?
+                AbyssTrace(body == 2 ? "corpse.loaded" : lastBody == 2 ?
                     "corpse.emptied_or_removed" : body ? "corpse.empty" : "corpse.none", player);
                 lastBody = body;
             }
         } else if (lastBody != -2) {
-            DeathTrace("corpse.unavailable", player, why);
+            AbyssTrace("corpse.unavailable", player, why);
             lastBody = -2;
         }
     }
@@ -17035,7 +17103,7 @@ void HandleRunDeath(bool exiting) {
         // corpse from a committed run, never town presence or zero HP alone.
         if (runStage.load() < 13 || runArrivalLevel || runResume.active ||
             !ObservationTelemetry::MatchesContext(runEpoch, game, player)) {
-            DeathTrace("town.skipped", player, runStage.load() < 13 ? "not committed" :
+            AbyssTrace("town.skipped", player, runStage.load() < 13 ? "not committed" :
                 runArrivalLevel ? "arriving" : runResume.active ? "resuming" : "context mismatch");
             return;
         }
@@ -17044,12 +17112,12 @@ void HandleRunDeath(bool exiting) {
         std::string error;
         if (!BindDeathItems(bound, error) ||
             !PlanDeathItems(bound, game, player, plan, error)) {
-            DeathTrace("town.plan_failed", player, error);
+            AbyssTrace("town.plan_failed", player, error);
             return;
         }
         if (std::none_of(plan.items.begin(), plan.items.end(),
                 [player](const DeathItem& item) { return item.owner != player; })) {
-            DeathTrace("town.no_equipped_corpse", player);
+            AbyssTrace("town.no_equipped_corpse", player);
             return;
         }
     }
@@ -17058,11 +17126,11 @@ void HandleRunDeath(bool exiting) {
     AbyssTelemetry::Outcome(AbyssTelemetry::Death);
     const auto mode = CharacterState::GetDeathMode(player);
     if (mode == CharacterState::DeathMode::Hardcore) {
-        DeathTrace("skip.hardcore", player);
+        AbyssTrace("skip.hardcore", player);
         return;
     }
     if (mode != CharacterState::DeathMode::Softcore) {
-        DeathTrace("skip.mode_unavailable", player);
+        AbyssTrace("skip.mode_unavailable", player);
         OutputDebugStringA("Roguelike death reset skipped: character mode unavailable\n");
         return;
     }
@@ -17077,10 +17145,10 @@ void HandleRunDeath(bool exiting) {
         LoseCarriedGold(player);
         if (!SaveWaypointDeath(error)) {
             runError = "waypoint death save: " + error;
-            DeathTrace("waypoint.save_failed", player, error);
+            AbyssTrace("waypoint.save_failed", player, error);
             return;
         }
-        DeathTrace("waypoint.kept_level", player);
+        AbyssTrace("waypoint.kept_level", player);
         runDeathHandled.store(true);
         return;
     }
@@ -17090,18 +17158,18 @@ void HandleRunDeath(bool exiting) {
     if (!BindDeathItems(bound, error) || !StarterKitReady(player, error) ||
         !PlanDeathItems(bound, game, player, plan, error)) {
         runError = "death preflight rejected: " + error;
-        DeathTrace("reset.preflight_failed", player, error);
+        AbyssTrace("reset.preflight_failed", player, error);
         OutputDebugStringA(("Roguelike " + runError + "\n").c_str());
         return;
     }
     if (!DeleteRunSnapshot(player, error)) {
         runError = "death reset could not remove run snapshot: " + error;
-        DeathTrace("reset.route_delete_failed", player, error);
+        AbyssTrace("reset.route_delete_failed", player, error);
         OutputDebugStringA(("Roguelike " + runError + "\n").c_str());
         return;
     }
     if (runDeathHandled.exchange(true, std::memory_order_acq_rel)) return;
-    DeathTrace("reset.begin", player);
+    AbyssTrace("reset.begin", player);
     const bool inventoryReset = WipeDeathItems(bound, game, player, plan, error);
     if (!inventoryReset)
         OutputDebugStringA(("Roguelike death inventory reset failed: " +
@@ -17112,7 +17180,7 @@ void HandleRunDeath(bool exiting) {
     if (inventoryReset && !reset)
         OutputDebugStringA(("Roguelike Softcore progression reset failed: " +
             error + "\n").c_str());
-    DeathTrace(!inventoryReset ? "reset.inventory_failed" :
+    AbyssTrace(!inventoryReset ? "reset.inventory_failed" :
         !reset ? "reset.progression_failed" : "reset.progression_ok", player, error);
     // Restore equipment even if progression failed after the run items were
     // removed; do not call the builder if inventory cleanup was incomplete.
@@ -17121,12 +17189,12 @@ void HandleRunDeath(bool exiting) {
     if (inventoryReset && !starter)
         OutputDebugStringA(("Roguelike starter kit restoration failed: " +
             error + "\n").c_str());
-    if (inventoryReset) DeathTrace(starter ? "starter.ok" : "starter.failed", player, error);
+    if (inventoryReset) AbyssTrace(starter ? "starter.ok" : "starter.failed", player, error);
     const json portalCleanup = RemoveRunOwnedObjects(game, player);
     if (!portalCleanup.value("ok", false))
         OutputDebugStringA(("Roguelike death portal cleanup uncertain: " +
             portalCleanup.dump() + "\n").c_str());
-    if (!portalCleanup.value("ok", false)) DeathTrace("reset.portal_cleanup_failed", player);
+    if (!portalCleanup.value("ok", false)) AbyssTrace("reset.portal_cleanup_failed", player);
     RestoreRoguelikeZones(false);
     if (reset && starter && portalCleanup.value("ok", false))
         autoEntrance.store(AutoEntrance::Waiting, std::memory_order_release);
