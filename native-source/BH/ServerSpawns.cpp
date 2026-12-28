@@ -11917,6 +11917,66 @@ bool GameDirectory(std::string& directory) {
     directory.resize(slash + 1);
     return true;
 }
+// Local only. Never record names, paths, item contents or the route document.
+// Reject links and unrelated files before compacting the oldest half.
+void AppendDeathLog(const char* line, DWORD length) {
+    std::string directory;
+    if (!GameDirectory(directory)) return;
+    HANDLE file = CreateFileA((directory + "abyss-debug.log").c_str(),
+        GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, nullptr, OPEN_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return;
+    constexpr DWORD limit = 256 * 1024;
+    BY_HANDLE_FILE_INFORMATION info{};
+    DWORD bytes = 0;
+    char prefix[6];
+    if (GetFileInformationByHandle(file, &info) && info.nNumberOfLinks == 1 &&
+        !(info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) &&
+        !info.nFileSizeHigh && info.nFileSizeLow <= limit &&
+        (!info.nFileSizeLow || (ReadFile(file, prefix, sizeof(prefix), &bytes, nullptr) &&
+            bytes == sizeof(prefix) && !memcmp(prefix, "Abyss ", sizeof(prefix))))) {
+        if (info.nFileSizeLow + length > limit) {
+            std::string tail(limit / 2, '\0');
+            if (SetFilePointer(file, -static_cast<LONG>(tail.size()), nullptr, FILE_END) != INVALID_SET_FILE_POINTER &&
+                ReadFile(file, tail.data(), static_cast<DWORD>(tail.size()), &bytes, nullptr) &&
+                bytes == tail.size()) {
+                const auto start = tail.find("\nAbyss ");
+                if (start != std::string::npos && SetFilePointer(file, 0, nullptr, FILE_BEGIN) == 0 &&
+                    WriteFile(file, tail.data() + start + 1, static_cast<DWORD>(tail.size() - start - 1),
+                        &bytes, nullptr) && bytes == tail.size() - start - 1)
+                    SetEndOfFile(file);
+            }
+        }
+        const DWORD end = SetFilePointer(file, 0, nullptr, FILE_END);
+        if (end <= limit - length) WriteFile(file, line, length, &bytes, nullptr);
+    }
+    CloseHandle(file);
+}
+void DeathTrace(const char* event, UnitAny* player, const std::string& reason = {}) {
+    // Rejected preflights can repeat every frame until the player exits.
+    static std::mutex traceMutex;
+    static std::string previous;
+    std::lock_guard<std::mutex> guard(traceMutex);
+    const int area = runStage.load();
+    const int depth = area >= 13 && area <= 254 ? zoneSlots[area].absoluteDepth : 0;
+    char detail[512];
+    snprintf(detail, sizeof(detail),
+        "%s run=%llu area=%d depth=%d waypoint=%d pending=%d handled=%d class=%d mode=%d level=%d %.180s",
+        event, static_cast<unsigned long long>(runActiveSerial), area, depth, waypointDepth,
+        int(runDeathPending.load()), int(runDeathHandled.load()),
+        player ? int(player->dwTxtFileNo) : -1, player ? int(player->dwMode) : -1,
+        player ? int(D2COMMON_GetUnitStat(player, STAT_LEVEL, 0)) : -1, reason.c_str());
+    if (previous == detail) return;
+    previous = detail;
+    SYSTEMTIME now{};
+    GetSystemTime(&now);
+    char line[640];
+    const int length = snprintf(line, sizeof(line),
+        "Abyss %04u-%02u-%02uT%02u:%02u:%02u.%03uZ pid=%lu %s\r\n",
+        now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute, now.wSecond,
+        now.wMilliseconds, GetCurrentProcessId(), detail);
+    if (length > 0 && length < sizeof(line)) AppendDeathLog(line, static_cast<DWORD>(length));
+}
 bool RunSnapshotPath(const std::string& character, std::string& path) {
     std::string directory;
     if (character.empty() || !GameDirectory(directory)) return false;
@@ -13064,13 +13124,20 @@ json StartTownRun(void* game, UnitAny* player, bool automatic = false) {
         if (ownedJobs.count(id)) return Failure("run entrance was already opened in this game");
     }
     std::shared_ptr<RunResumeState> saved;
-    if (!LoadRunSnapshot(player, saved, error))
+    if (!LoadRunSnapshot(player, saved, error)) {
+        DeathTrace("town.route_unavailable", player);
         return Failure("saved route snapshot unavailable: " + error);
+    }
+    DeathTrace(saved ? "town.saved_route" : "town.no_route", player,
+        saved ? "saved_waypoint=" + std::to_string(saved->waypointDepth) : "");
     if (saved) {
         bool recovered = false;
         const bool waypoint = saved->waypointDepth != 0;
-        if (!ServerSpawns::RecoverSavedCorpse(game, player, waypoint, recovered, error))
+        if (!ServerSpawns::RecoverSavedCorpse(game, player, waypoint, recovered, error)) {
+            DeathTrace("recovery.failed", player, error);
             return Failure("saved death recovery failed: " + error);
+        }
+        if (recovered) DeathTrace(waypoint ? "recovery.waypoint" : "recovery.reset", player);
         if (recovered && !waypoint) saved.reset();
         else if (recovered && !saved->waypointPending && !saved->waypointCorpse) {
             if (!PrepareWaypointResume(*saved, error))
@@ -15526,6 +15593,7 @@ void OnNaturalKill(void* game, UnitAny* defender) {
         (defender->dwMode == PLAYER_MODE_DEATH || defender->dwMode == PLAYER_MODE_DEAD)) {
         if (CharacterState::GetDeathMode(defender) == CharacterState::DeathMode::Softcore)
             runDeathPending.store(true, std::memory_order_release);
+        DeathTrace("kill", defender);
         return;
     }
     if (runGame.load(std::memory_order_acquire) != game || !game || !runPlayer ||
@@ -16282,6 +16350,7 @@ void RestoreRoguelikeZones(bool saveSnapshot) {
     }
     void* previousGame = runGame.load(std::memory_order_acquire);
     UnitAny* previousPlayer = runPlayer;
+    if (previousGame) DeathTrace(saveSnapshot ? "session.exit" : "reset.cleanup", nullptr);
     if (!saveSnapshot) RestoreDeathRegions(previousGame);
     if (!ClearRunAuraSkill(previousGame, previousPlayer)) {
         OutputDebugStringA("Roguelike game teardown could not verify temporary aura skill cleanup\n");
@@ -16865,6 +16934,7 @@ bool RecoverSavedCorpse(void* game, UnitAny* player, bool waypoint, bool& recove
         return false;
     }
     if (!bound.firstCorpse(player->pInventory)) return true;
+    DeathTrace("recovery.corpse_node", player);
     DeathPlan plan;
     if (!PlanDeathItems(bound, game, player, plan, error)) return false;
     if (std::none_of(plan.items.begin(), plan.items.end(),
@@ -16926,25 +16996,73 @@ void HandleRunDeath(bool exiting) {
     const bool dead = player->dwMode == PLAYER_MODE_DEAD;
     const bool returned = !dying && !dead && PortalArea(player, 1);
     if (!dying && !dead && !returned) return;
+    // Observe independently of inventory preflight: even an unsupported
+    // player item can block planning while a loaded corpse is picked up.
+    static thread_local int lastState = -1;
+    static thread_local std::uint64_t lastRun = 0;
+    static thread_local int lastBody = -1;
+    const int state = exiting ? 3 : returned ? 2 : dead ? 1 : 0;
+    if (lastRun != runActiveSerial || state != lastState) {
+        if (lastRun != runActiveSerial) lastBody = -1;
+        lastRun = runActiveSerial;
+        lastState = state;
+        DeathTrace(exiting ? "exit.death_check" : returned ? "town.return" :
+            dead ? "dead" : "dying", player);
+    }
+    if ((returned || dead) && !runDeathHandled.load() &&
+        ObservationTelemetry::MatchesContext(runEpoch, game, player)) {
+        DeathBindings bindings;
+        std::string why;
+        int body = 0;
+        if (BindDeathItems(bindings, why) &&
+            VisitDeathCorpses(bindings, game, player, [&](UnitAny* corpse) {
+                if (corpse->pInventory->pFirstItem) body = 2;
+                else if (!body) body = 1;
+                return true;
+            }, why)) {
+            if (body != lastBody) {
+                DeathTrace(body == 2 ? "corpse.loaded" : lastBody == 2 ?
+                    "corpse.emptied_or_removed" : body ? "corpse.empty" : "corpse.none", player);
+                lastBody = body;
+            }
+        } else if (lastBody != -2) {
+            DeathTrace("corpse.unavailable", player, why);
+            lastBody = -2;
+        }
+    }
     if (returned && !runDeathPending.load()) {
         // Escape can beat both frame observations. Only accept an owned
         // corpse from a committed run, never town presence or zero HP alone.
         if (runStage.load() < 13 || runArrivalLevel || runResume.active ||
-            !ObservationTelemetry::MatchesContext(runEpoch, game, player)) return;
+            !ObservationTelemetry::MatchesContext(runEpoch, game, player)) {
+            DeathTrace("town.skipped", player, runStage.load() < 13 ? "not committed" :
+                runArrivalLevel ? "arriving" : runResume.active ? "resuming" : "context mismatch");
+            return;
+        }
         DeathBindings bound;
         DeathPlan plan;
         std::string error;
         if (!BindDeathItems(bound, error) ||
-            !PlanDeathItems(bound, game, player, plan, error) ||
-            std::none_of(plan.items.begin(), plan.items.end(),
-                [player](const DeathItem& item) { return item.owner != player; })) return;
+            !PlanDeathItems(bound, game, player, plan, error)) {
+            DeathTrace("town.plan_failed", player, error);
+            return;
+        }
+        if (std::none_of(plan.items.begin(), plan.items.end(),
+                [player](const DeathItem& item) { return item.owner != player; })) {
+            DeathTrace("town.no_equipped_corpse", player);
+            return;
+        }
     }
     depthSnapshot.store({}, std::memory_order_release);
     if (runDeathHandled.load(std::memory_order_acquire)) return;
     AbyssTelemetry::Outcome(AbyssTelemetry::Death);
     const auto mode = CharacterState::GetDeathMode(player);
-    if (mode == CharacterState::DeathMode::Hardcore) return;
+    if (mode == CharacterState::DeathMode::Hardcore) {
+        DeathTrace("skip.hardcore", player);
+        return;
+    }
     if (mode != CharacterState::DeathMode::Softcore) {
+        DeathTrace("skip.mode_unavailable", player);
         OutputDebugStringA("Roguelike death reset skipped: character mode unavailable\n");
         return;
     }
@@ -16959,8 +17077,10 @@ void HandleRunDeath(bool exiting) {
         LoseCarriedGold(player);
         if (!SaveWaypointDeath(error)) {
             runError = "waypoint death save: " + error;
+            DeathTrace("waypoint.save_failed", player, error);
             return;
         }
+        DeathTrace("waypoint.kept_level", player);
         runDeathHandled.store(true);
         return;
     }
@@ -16970,15 +17090,18 @@ void HandleRunDeath(bool exiting) {
     if (!BindDeathItems(bound, error) || !StarterKitReady(player, error) ||
         !PlanDeathItems(bound, game, player, plan, error)) {
         runError = "death preflight rejected: " + error;
+        DeathTrace("reset.preflight_failed", player, error);
         OutputDebugStringA(("Roguelike " + runError + "\n").c_str());
         return;
     }
     if (!DeleteRunSnapshot(player, error)) {
         runError = "death reset could not remove run snapshot: " + error;
+        DeathTrace("reset.route_delete_failed", player, error);
         OutputDebugStringA(("Roguelike " + runError + "\n").c_str());
         return;
     }
     if (runDeathHandled.exchange(true, std::memory_order_acq_rel)) return;
+    DeathTrace("reset.begin", player);
     const bool inventoryReset = WipeDeathItems(bound, game, player, plan, error);
     if (!inventoryReset)
         OutputDebugStringA(("Roguelike death inventory reset failed: " +
@@ -16989,6 +17112,8 @@ void HandleRunDeath(bool exiting) {
     if (inventoryReset && !reset)
         OutputDebugStringA(("Roguelike Softcore progression reset failed: " +
             error + "\n").c_str());
+    DeathTrace(!inventoryReset ? "reset.inventory_failed" :
+        !reset ? "reset.progression_failed" : "reset.progression_ok", player, error);
     // Restore equipment even if progression failed after the run items were
     // removed; do not call the builder if inventory cleanup was incomplete.
     const bool starter = inventoryReset &&
@@ -16996,10 +17121,12 @@ void HandleRunDeath(bool exiting) {
     if (inventoryReset && !starter)
         OutputDebugStringA(("Roguelike starter kit restoration failed: " +
             error + "\n").c_str());
+    if (inventoryReset) DeathTrace(starter ? "starter.ok" : "starter.failed", player, error);
     const json portalCleanup = RemoveRunOwnedObjects(game, player);
     if (!portalCleanup.value("ok", false))
         OutputDebugStringA(("Roguelike death portal cleanup uncertain: " +
             portalCleanup.dump() + "\n").c_str());
+    if (!portalCleanup.value("ok", false)) DeathTrace("reset.portal_cleanup_failed", player);
     RestoreRoguelikeZones(false);
     if (reset && starter && portalCleanup.value("ok", false))
         autoEntrance.store(AutoEntrance::Waiting, std::memory_order_release);
