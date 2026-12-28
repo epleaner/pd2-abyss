@@ -16685,6 +16685,11 @@ bool InspectSocketTree(UnitAny* item, Inventory* parent, DeathPlan& plan,
     }
     return true;
 }
+bool DeathStashLocation(unsigned location) {
+    // S14 ProjectDiablo +3824C0/+3825B0 swap the selected tab (4)
+    // with the parked tabs in LocalStashPagesSave (5).
+    return location == STORAGE_STASH || location == 5;
+}
 bool InspectOwnedDeathItems(UnitAny* owner, UnitAny* player,
     DeathPlan& plan, std::string& error) {
     Inventory* inventory = owner->pInventory;
@@ -16701,11 +16706,10 @@ bool InspectOwnedDeathItems(UnitAny* owner, UnitAny* player,
             return false;
         }
         const ItemData* data = current->pItemData;
+        const bool stash = !cursor && owner == player && DeathStashLocation(data->ItemLocation);
         const bool storage = current->dwMode == ITEM_MODE_INV_STASH_CUBE_STORE &&
             data->NodePage == NODEPAGE_STORAGE &&
-            (data->ItemLocation == STORAGE_INVENTORY ||
-             data->ItemLocation == STORAGE_CUBE ||
-             (!cursor && owner == player && data->ItemLocation == STORAGE_STASH));
+            (data->ItemLocation == STORAGE_INVENTORY || data->ItemLocation == STORAGE_CUBE || stash);
         // S14 D2Common +0x21ACD assigns body grid slots 11/12 node 4,
         // distinct from both active equipment (3) and the stash storage ID (4).
         constexpr unsigned secondaryNode = 4;
@@ -16721,7 +16725,7 @@ bool InspectOwnedDeathItems(UnitAny* owner, UnitAny* player,
             data->NodePage == NODEPAGE_BELTSLOTS &&
             data->ItemLocation == STORAGE_NULL;
         const bool held = cursor && current->dwMode == ITEM_MODE_ON_CURSOR &&
-            data->ItemLocation != STORAGE_STASH;
+            !DeathStashLocation(data->ItemLocation);
         if (!(storage || equipment || belt || held)) {
             char detail[192];
             snprintf(detail, sizeof(detail),
@@ -16733,6 +16737,23 @@ bool InspectOwnedDeathItems(UnitAny* owner, UnitAny* player,
             return false;
         }
         if (!InspectSocketTree(current, inventory, plan, 0, error)) return false;
+        if (stash) {
+            // Tab zero is private. PD2 temporarily rewrites grid positions
+            // during serialization; never infer ownership during that swap.
+            const auto* tabs = player->pPlayerData;
+            if (!Readable(tabs, sizeof(PlayerData)) || tabs->_0x1C4 || tabs->_0x1C8 ||
+                tabs->_0x1B4 > 16 || !Readable(current->pItemPath, sizeof(ItemPath))) {
+                error = "death stash tab unavailable or changing";
+                return false;
+            }
+            // +382810 packs tabs in 10x15 rectangles. Only the origin
+            // rectangle can hold parked private items when a shared tab is open.
+            const bool privateSelected = tabs->_0x1B4 == 0;
+            const bool personal = data->ItemLocation == STORAGE_STASH ? privateSelected :
+                !privateSelected && !data->BodyLocation &&
+                current->pItemPath->dwPosX < 10 && current->pItemPath->dwPosY < 15;
+            if (!personal) return true; // Validate links, but never schedule shared items for removal.
+        }
         plan.items.push_back({owner,current});
         return true;
     };
@@ -16958,7 +16979,7 @@ bool CreateDeathStarterKit(const DeathBindings& bound, void* game,
             }
             const ItemsTxt* text = D2COMMON_GetItemText(item->dwTxtFileNo);
             if (Readable(text, sizeof(ItemsTxt)) && text->dwcode == code &&
-                item->pItemData->ItemLocation != STORAGE_STASH &&
+                !DeathStashLocation(item->pItemData->ItemLocation) &&
                 (!slot[4] ||
                  (item->dwMode == ITEM_MODE_EQUIPPED &&
                   item->pItemData->BodyLocation == slot[4])))
@@ -16982,7 +17003,7 @@ bool CreateDeathStarterKit(const DeathBindings& bound, void* game,
             return false;
         }
         if ((text->dwcode & 0x00ffffffu) == 0x00646972u &&
-            item->pItemData->ItemLocation != STORAGE_STASH) {
+            !DeathStashLocation(item->pItemData->ItemLocation)) {
             error = "native starter builder granted a Horadric Almanac";
             return false;
         }
