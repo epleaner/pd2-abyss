@@ -3287,11 +3287,16 @@ struct NamedRewardPool {
         const ItemsTxt* base = D2COMMON_GetItemTextFromItemCode(code, &index);
         if (index < 0 || index >= bases.nItemsTxtRecordCount ||
             base != bases.pItemsTxt + index || base->dwcode != code ||
-            base->nType >= records.dwItemsTypeRecs ||
-            !RewardBaseRowEligible(*base, itemLevel, playerLevel, false, kind, uniqueEquipment))
+            base->nType >= records.dwItemsTypeRecs)
+            return -1;
+        using namespace RoguelikeLoot;
+        const auto candidateKind = source == NamedRewardSource::Dedicated &&
+            kind == BaseKind::Equipment && RewardSpecialBaseCode(base->szCode, BaseKind::Jewelry, 0)
+            ? BaseKind::Jewelry : kind;
+        if (!RewardBaseRowEligible(*base, itemLevel, playerLevel, false, candidateKind, uniqueEquipment))
             return -1;
         if (base->bstackable) return StackableEquipment(index, *base) ? index : -1;
-        return RewardBaseEligible(bases, *base, index, false, 0, kind, charmSize) ? index : -1;
+        return RewardBaseEligible(bases, *base, index, false, 0, candidateKind, charmSize) ? index : -1;
     }
 
     template <class Row>
