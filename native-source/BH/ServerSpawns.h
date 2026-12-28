@@ -29,6 +29,7 @@ namespace ServerSpawns {
     void OnWorldPopulationCompleted();
     unsigned TooltipRunDepth();
     void SettleRunFrame();
+    void SyncHoveredResistances();
     void DrawBuffTimers(const std::string& directory);
     void DrawMonsterDots();
     nlohmann::json CreateRoguelikePortal(const nlohmann::json& args);

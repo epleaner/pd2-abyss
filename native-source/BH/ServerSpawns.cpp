@@ -74,6 +74,7 @@ namespace ServerSpawns {
     void TryCompleteClear(void* game, int level, UnitAny* starter = nullptr);
     void RestoreRoguelikeZones(bool saveSnapshot);
     void HandleRunDeath();
+    bool IsRunHostile(UnitAny* defender);
     bool SelectVanillaEncounterPool(unsigned depth, std::minstd_rand& random,
         const std::array<std::uint16_t, 2>& excludedPrimaries,
         unsigned excludedCount,
@@ -13403,8 +13404,34 @@ void CaptureBuffTimers(void* game, UnitAny* player) {
     std::lock_guard<std::mutex> guard(buffMutex);
     buffSnapshot = next;
 }
+// Pass only the hovered GUID and a resistance mask between client and server.
+// Normal-difficulty client stats do not include the run's depth adjustments.
+std::atomic<DWORD> hoverMonster{0};
+constexpr int hoverStats[] = {STAT_DMGREDUCTIONPCT, STAT_MAGICDMGREDUCTIONPCT,
+    STAT_FIRERESIST, STAT_LIGHTNINGRESIST, STAT_COLDRESIST, STAT_POISONRESIST};
+struct MonsterResists {
+    DWORD id;
+    int values[std::size(hoverStats)];
+};
+std::mutex hoverMutex;
+MonsterResists pendingResists{};
+void CaptureImmunities(void* game, UnitAny* player) {
+    const DWORD id = hoverMonster.load();
+    if (!id || !game || game != runGame.load() || player != runPlayer) return;
+    UnitAny* unit = FindServerMonster(game, id);
+    if (!unit || unit->dwMode == 0 || unit->dwMode == 12 || !ServerSpawns::IsRunHostile(unit)) return;
+    MonsterResists sample{id};
+    for (unsigned i = 0; i < std::size(hoverStats); ++i)
+        sample.values[i] = static_cast<int>(D2COMMON_GetUnitStat(unit, hoverStats[i], 0));
+    std::lock_guard<std::mutex> guard(hoverMutex);
+    if (hoverMonster.load() == id) pendingResists = sample;
+}
 int __fastcall ChatHook(void* game, UnitAny* player, BYTE* packet, int size) {
     const std::string_view command = ChatMessageText(packet, size);
+    if (command == "run immune") {
+        CaptureImmunities(game, player);
+        return 0;
+    }
     if (command == "run map") {
         CaptureMonsterDots(game, player);
         return 0;
@@ -14891,7 +14918,6 @@ bool RerollOfferedChoice(void* game, UnitAny* player,
         ticket ? RoguelikeLoot::RerollEffect::BossZone : effect));
     return true;
 }
-bool IsRunHostile(UnitAny* defender);
 void ScaleRoguelikeDamage(void* game, UnitAny* attacker, UnitAny* defender,
     int bMissile, void* damage) {
     const int level = runStage.load(std::memory_order_acquire);
@@ -14943,11 +14969,14 @@ void ScaleRoguelikeDamage(void* game, UnitAny* attacker, UnitAny* defender,
     // Physical, fire, lightning, magic, cold, poison rate and burn rate.
     // Duration, drain, stun and other fields are not damage components.
     constexpr size_t components[] = {8, 0x10, 0x1c, 0x20, 0x24, 0x28, 0x14};
+    // Death effects already use the scaled monster level or corpse life.
+    // Do not apply the living boss's area/base ratio a second time.
+    const bool deathEffect = owner->dwMode == 0 || owner->dwMode == 12;
     int scaled[std::size(components)];
     auto* bytes = static_cast<BYTE*>(damage);
     for (unsigned i = 0; i < std::size(components); ++i) {
         const int original = *reinterpret_cast<int*>(bytes + components[i]);
-        const int64_t value = nativeLevel && original > 0 ?
+        const int64_t value = nativeLevel && !deathEffect && original > 0 ?
             (int64_t(original) * zoneSlots[level].configuredRow.wMonLvl[0] +
                 nativeLevel / 2) / nativeLevel : original;
         if (value > INT_MAX) return;
@@ -14972,10 +15001,10 @@ void ScaleRoguelikeDamage(void* game, UnitAny* attacker, UnitAny* defender,
         }
     if (nativeLevel && projectile && sourceId == runBossDamageSources[0].id) {
         ++runBossProjectileHits;
-        if (!runBossProjectileOriginal)
+        if (!runBossProjectileOriginal || deathEffect)
             for (unsigned i = 0; i < std::size(components); ++i) {
                 const int original = *reinterpret_cast<int*>(bytes + components[i]);
-                if (original > 0 && original != scaled[i]) {
+                if (original > 0 && (deathEffect || original != scaled[i])) {
                     runBossProjectileOriginal = original;
                     runBossProjectileApplied = scaled[i];
                     runBossProjectileComponent = static_cast<unsigned>(components[i]);
@@ -15704,6 +15733,43 @@ bool BuffTimersEnabled(const std::string& directory) {
         group->contains("buff_timers") && group->at("buff_timers") == true;
     return enabled;
 }
+void SyncHoveredResistances() {
+    if (!runGame.load() || !setNativeItemStat || D2CLIENT_GetUIState(UI_HELP_MENU)) return;
+    UnitAny* unit = D2CLIENT_GetSelectedUnit();
+    const DWORD id = unit && unit->dwType == UNIT_MONSTER &&
+        unit->dwMode != 0 && unit->dwMode != 12 ? unit->dwUnitId : 0;
+    static ULONGLONG nextSample = 0;
+    if (hoverMonster.load() != id) {
+        hoverMonster.store(id);
+        std::lock_guard<std::mutex> guard(hoverMutex);
+        pendingResists = {};
+        nextSample = 0;
+    }
+    if (!id) return;
+    const auto now = GetTickCount64();
+    if (now >= nextSample) {
+        nextSample = now + 150;
+        BYTE packet[16] = {0x15, 1, 0};
+        memcpy(packet + 3, "run immune", 10);
+        D2NET_SendPacket(sizeof(packet), 0, packet);
+    }
+    MonsterResists sample;
+    {
+        std::lock_guard<std::mutex> guard(hoverMutex);
+        if (pendingResists.id != id) return;
+        sample = pendingResists;
+        pendingResists = {};
+    }
+    // The client initializes these from local difficulty. Mirror the server
+    // totals on the client unit and let the stock tooltip lay out its rows.
+    for (unsigned i = 0; i < std::size(hoverStats); ++i) {
+        const int stat = hoverStats[i];
+        const int current = static_cast<int>(D2COMMON_GetUnitStat(unit, stat, 0));
+        if (current == sample.values[i]) continue;
+        const int base = D2COMMON_GetBaseStatSigned(unit, stat, 0);
+        setNativeItemStat(unit, stat, base + sample.values[i] - current, 0);
+    }
+}
 void DrawBuffTimers(const std::string& directory) {
     if (!runGame.load() || !D2GFX_DrawRectangle || D2CLIENT_GetUIState(UI_HELP_MENU)) return;
     UnitAny* player = D2CLIENT_GetPlayerUnit();
@@ -15872,6 +15938,11 @@ void RestoreRoguelikeZones(bool saveSnapshot) {
     {
         std::lock_guard<std::mutex> guard(buffMutex);
         buffSnapshot = {};
+    }
+    hoverMonster.store(0);
+    {
+        std::lock_guard<std::mutex> guard(hoverMutex);
+        pendingResists = {};
     }
     void* previousGame = runGame.load(std::memory_order_acquire);
     UnitAny* previousPlayer = runPlayer;
