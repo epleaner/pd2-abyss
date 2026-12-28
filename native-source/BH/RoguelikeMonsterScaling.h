@@ -6,6 +6,22 @@
 namespace RoguelikeMonsterScaling {
 constexpr int kHitPointUnit = 256;
 
+// Shared by all direct percentage heals on one hostile, not per caster.
+struct Healing {
+    std::uint32_t lastFrame = 0;
+    unsigned casts = 0;
+
+    int Limit(std::uint32_t frame, int life, int maximum, int requested) {
+        if (life <= 0 || life >= maximum || requested <= life) return requested;
+        if (casts >= 3 || (casts && frame - lastFrame < 5 * 25)) return life;
+        const int cap = maximum / 20;
+        if (!cap) return life;
+        ++casts;
+        lastFrame = frame;
+        return requested - life > cap ? life + cap : requested;
+    }
+};
+
 // The level cap ends the introductory ramp. Deeper floors add a steeper,
 // bounded curve without a one-time difficulty jump.
 constexpr int Ramp(int depth) noexcept {

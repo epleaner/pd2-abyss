@@ -464,6 +464,7 @@ std::string runError;
 std::string runDropError;
 unsigned runDropFailureCount = 0;
 std::array<std::uint64_t, 2048> runKillLootLedger{};
+std::map<DWORD, RoguelikeMonsterScaling::Healing> monsterHealing;
 int runKillLootLedgerLevel = 0;
 unsigned runChoiceSerial = 0;
 std::uint64_t runEntrySerial = 0;
@@ -1257,6 +1258,31 @@ bool MarketGridFreeCells(const Inventory* inventory, unsigned page,
         if (!cells[i]) ++freeCells;
     return true;
 }
+// S14 server skill function 96 has already picked the recipient and rolled
+// its percentage. Intercept just its final life write, never general stat edits.
+void* originalMonsterHeal = nullptr;
+int __stdcall LimitMonsterHeal(UnitAny* target, int requested) {
+    void* game = runGame.load(std::memory_order_acquire);
+    const int area = runStage.load(std::memory_order_acquire);
+    const int depth = ServerSpawns::CombatRunDepth(game, area);
+    if (!depth || target->dwType != UNIT_MONSTER ||
+        !ServerSpawns::LateMonsterLevel(game, area, depth, target, target->dwUnitId) ||
+        !ServerSpawns::IsRunHostile(target)) return requested;
+    const int life = D2COMMON_GetUnitStat(target, STAT_HP, 0);
+    if (requested <= life) return requested;
+    const int maximum = D2COMMON_GetUnitStat(target, STAT_MAXHP, 0);
+    const DWORD frame = *reinterpret_cast<const DWORD*>(static_cast<const BYTE*>(game) + 0xA8);
+    return monsterHealing[target->dwUnitId].Limit(frame, life, maximum, requested);
+}
+__declspec(naked) void MonsterHealHook() {
+    __asm {
+        push ebx
+        push ebp
+        call LimitMonsterHeal
+        mov ebx, eax
+        jmp dword ptr [originalMonsterHeal]
+    }
+}
 // PD2's standalone named constructor, also used by +384740. It saves and
 // restores this row's unique bit; it needs neither a map ID nor an event.
 using GheedUnique = UnitAny* (__fastcall*)(void*, UnitAny*, int, int, int, int, int);
@@ -2000,6 +2026,13 @@ bool InstallChoiceNames(std::string& error) {
     marketModuleBase = reinterpret_cast<uintptr_t>(pricing);
     originalMapAreaCheck = reinterpret_cast<MapAreaCheck>(mapCheck);
     createGheedUnique = reinterpret_cast<GheedUnique>(pricing + 0x384240);
+    const BYTE healWrite[] = {0x6a,0,0x53,0x6a,6,0x55,0xe8,0xfe,0x6b,0xf5,0xff,0x5d,0x5f,0x5e};
+    originalMonsterHeal = gameImage + 0xB3869;
+    if (!Readable(originalMonsterHeal, sizeof(healWrite)) ||
+        memcmp(originalMonsterHeal, healWrite, sizeof(healWrite))) {
+        error = "unrecognized S14 monster percentage heal";
+        return false;
+    }
     originalGheedCopy = gameImage + 0xBEB06;
     gheedCopyNext = gameImage + 0xBEB10;
     originalGheedCommit = gameImage + 0xBEC6D;
@@ -2201,6 +2234,7 @@ bool InstallChoiceNames(std::string& error) {
         !AttachImbueAltarOperator(gameImage) ||
         !AttachMalusOperator(gameImage) ||
         !AttachTreasureTowerCasts(gameImage, client) ||
+        DetourAttach(&originalMonsterHeal, reinterpret_cast<void*>(MonsterHealHook)) != NO_ERROR ||
         DetourAttach(&originalGheedCopy, reinterpret_cast<void*>(GheedCopyHook)) != NO_ERROR ||
         DetourAttach(&originalGheedCommit, reinterpret_cast<void*>(GheedCommitHook)) != NO_ERROR ||
         DetourAttach(reinterpret_cast<void**>(&originalMarketPrice), reinterpret_cast<void*>(MarketPriceHook)) != NO_ERROR ||
@@ -11413,6 +11447,7 @@ int __fastcall ClickHook(void* game, UnitAny* player, BYTE* packet, int size) {
                         gheedQuotes.Clear();
                         ClearStarterQuotes();
                         UberMarket::Clear();
+                        monsterHealing.clear();
                         runStage.store(destination, std::memory_order_release);
                         if (UberArena(source)) SetUberEvent(game, 0, 0);
                         RetireEncounter(game, player, source);
@@ -11763,6 +11798,7 @@ json ArmRun(void* game, UnitAny* player, const Pending& request) {
     lastPortalSound.store(0);
     runKillLootLedger.fill(0);
     runKillLootLedgerLevel = 0;
+    monsterHealing.clear();
     urnChampionPacks = {}; // New game, including snapshot resume: never restore unit pointers.
     fallenPulseLevel.store(0, std::memory_order_release);
     runRetiredDestinations.fill(false);
