@@ -653,19 +653,12 @@ bool ResistanceRow(UnitAny* unit, int depth, const MonStatsTxt*& row) {
 }
 bool BuildResistanceTargets(UnitAny* unit, const MonStatsTxt& row,
     int depth, int* targets) {
-    const WORD normalValues[] = {row.wResDmg, row.wResMagic, row.wResFire,
-        row.wResLight, row.wResCold, row.wResPoison};
-    const WORD nightmareValues[] = {row.wResDmg_N, row.wResMagic_N,
-        row.wResFire_N, row.wResLight_N, row.wResCold_N, row.wResPoison_N};
-    const WORD hellValues[] = {row.wResDmg_H, row.wResMagic_H, row.wResFire_H,
-        row.wResLight_H, row.wResCold_H, row.wResPoiosn_H};
-    for (size_t i = 0; i < kResistanceCount; ++i) {
-        const int normal = RoguelikeResistance::DecodeMonsterResistanceWord(normalValues[i]);
-        const int nightmare = RoguelikeResistance::DecodeMonsterResistanceWord(nightmareValues[i]);
-        const int hell = RoguelikeResistance::DecodeMonsterResistanceWord(hellValues[i]);
+    const RoguelikeResistance::MonsterBases bases(row);
+    for (unsigned i = 0; i < kResistanceCount; ++i) {
+        const int normal = RoguelikeResistance::DecodeMonsterResistanceWord(bases.normal[i]);
+        const int hell = RoguelikeResistance::DecodeMonsterResistanceWord(bases.hell[i]);
         int interpolated = 0;
-        if (!RoguelikeResistance::InterpolateMonsterResistance(
-                normal, nightmare, hell, depth > 99 ? 99 : depth, interpolated)) return false;
+        if (!bases.AtDepth(i, depth, interpolated)) return false;
         const int stat = kStats[kFirstResistance + i];
         int64_t delta = int64_t(interpolated) - normal;
         // The getters carry signed stats in DWORDs. Sign-extend before adding the delta.

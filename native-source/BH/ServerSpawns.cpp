@@ -2819,14 +2819,14 @@ bool RewardLevelsValid(int itemLevel, int playerLevel) {
 }
 bool RewardBaseRowEligible(const ItemsTxt& row, int itemLevel,
     int playerLevel, bool starter, RoguelikeLoot::BaseKind kind,
-    bool allowStackable = false) {
+    bool allowStackable = false, bool setPortal = false) {
     if (!row.bspawnable || row.bquest || (row.bstackable && !allowStackable) ||
         (kind == RoguelikeLoot::BaseKind::Equipment && row.buseable))
         return false;
     if (!row.binvwidth || !row.binvheight) return false;
     if (!RoguelikeLoot::RewardBaseLevelsEligible(
             row.blevel, row.blevelreq, itemLevel, playerLevel, starter,
-            kind == RoguelikeLoot::BaseKind::Charm))
+            setPortal || kind == RoguelikeLoot::BaseKind::Charm))
         return false;
     return !starter || row.dwnormcode == row.dwcode;
 }
@@ -3429,6 +3429,8 @@ struct NamedRewardPool {
     int charmSize;
     RoguelikeLoot::NamedRewardSource source;
     const int depth = NamedRewardDepth(itemLevel);
+    const bool setPortal = reward.quality == 5 &&
+        source == RoguelikeLoot::NamedRewardSource::Dedicated;
     const bool uniqueEquipment = reward.quality == 7 &&
         kind == RoguelikeLoot::BaseKind::Equipment &&
         source != RoguelikeLoot::NamedRewardSource::Other;
@@ -3453,7 +3455,8 @@ struct NamedRewardPool {
         const auto candidateKind = source == NamedRewardSource::Dedicated &&
             kind == BaseKind::Equipment && RewardSpecialBaseCode(base->szCode, BaseKind::Jewelry, 0)
             ? BaseKind::Jewelry : kind;
-        if (!RewardBaseRowEligible(*base, itemLevel, playerLevel, false, candidateKind, uniqueEquipment))
+        if (!RewardBaseRowEligible(*base, itemLevel, playerLevel, false,
+                candidateKind, uniqueEquipment, setPortal))
             return -1;
         if (base->bstackable) return StackableEquipment(index, *base) ? index : -1;
         return RewardBaseEligible(bases, *base, index, false, 0, candidateKind, charmSize) ? index : -1;
@@ -3468,7 +3471,10 @@ struct NamedRewardPool {
         const int index = MatchingRewardBase(row.dwCode);
         if (index < 0) return false;
         const ItemsTxt& base = bases.pItemsTxt[index];
-        weight *= RoguelikeLoot::NamedLevelWeight(depth, base.blevel, row.wLvl);
+        // Early bases get reduced tickets instead of the late-game debut bonus.
+        const int early = int(base.blevel) - itemLevel;
+        weight *= setPortal && early > 0 ? (early <= 10 ? 50 : 25) :
+            RoguelikeLoot::NamedLevelWeight(depth, base.blevel, row.wLvl);
         if (reward.quality == 7) {
             // Equal-rarity uniques: normal / exceptional / elite = 4 / 2 / 1.
             weight *= base.dwcode == base.dwultracode ? 1 :
@@ -3536,16 +3542,15 @@ struct NamedRewardPool {
         }
         // Defer duplicates until we know which families have a legal missing
         // piece. A level-locked sibling must not suppress an entire family.
-        const bool protect = source == RoguelikeLoot::NamedRewardSource::Dedicated;
         RoguelikeLoot::SetDiscoveries missing;
         for (unsigned i = 0; i < records.dwSetItemsRecs; ++i) {
             const SetItemsTxt& row = records.pSetItemsTxt[i];
-            if (row.nSetId >= records.dwSetsRecs || (protect && runSetPieces[i])) continue;
+            if (row.nSetId >= records.dwSetsRecs || (setPortal && runSetPieces[i])) continue;
             const bool sibling = started[row.nSetId] && !runSetPieces[i];
             if (Consider(row, static_cast<int>(i), std::uint64_t(row.dwRarity) * (sibling ? 2 : 1)) && sibling)
                 missing.set(row.nSetId);
         }
-        if (protect && started.any()) for (unsigned i = 0; i < records.dwSetItemsRecs; ++i) {
+        if (setPortal && started.any()) for (unsigned i = 0; i < records.dwSetItemsRecs; ++i) {
             if (!runSetPieces[i]) continue;
             const auto& row = records.pSetItemsTxt[i];
             if (row.nSetId < records.dwSetsRecs && !missing[row.nSetId])
@@ -8554,6 +8559,44 @@ std::uint64_t AuthoredMapTiles(const sgptDataTable& table, int target) {
     DWORD width, height;
     return AuthoredMapDimensions(table, target, width, height) ? std::uint64_t(width) * height : 0;
 }
+unsigned ExtraBossCount(const RoguelikeAffixes::Roll& roll);
+// Compiled LvlPrest: LevelId=0x04, Files=0x40, File1=0x44 (60 bytes).
+constexpr size_t kArenaPresetSize = 0x1B0;
+bool ArenaPresetsReadable(const sgptDataTable& table) {
+    return table.pLvlPrest && table.dwLvlPrestRecs >= 121 && table.dwLvlPrestRecs <= 8192 &&
+        Readable(table.pLvlPrest, kArenaPresetSize * table.dwLvlPrestRecs);
+}
+std::string_view ArenaPresetFile(const BYTE* row) {
+    if (*reinterpret_cast<const DWORD*>(row + 0x40) != 1) return {};
+    const char* path = reinterpret_cast<const char*>(row + 0x44);
+    const size_t length = strnlen_s(path, 60);
+    if (length < 5 || length >= 60 || _stricmp(path + length - 4, ".ds1") != 0) return {};
+    return {path, length};
+}
+std::string_view PortalLayout(const sgptDataTable& table, int target) {
+    if (!ArenaPresetsReadable(table)) return {};
+    for (DWORD i = 0; i < table.dwLvlPrestRecs; ++i) {
+        const BYTE* row = table.pLvlPrest + kArenaPresetSize * i;
+        if (*reinterpret_cast<const DWORD*>(row + 4) != static_cast<DWORD>(target)) continue;
+        const auto file = ArenaPresetFile(row);
+        return file.substr(file.find_last_of("\\/") + 1);
+    }
+    return {};
+}
+unsigned PortalImmunities(const sgptDataTable& table, const Pending::Zone& zone) {
+    unsigned mask = 0;
+    const auto include = [&](int id) {
+        if (id >= 0 && static_cast<DWORD>(id) < table.dwMonStatsRecs &&
+            Readable(table.pMonStatsTxt + id, sizeof(MonStatsTxt)))
+            mask |= RoguelikeResistance::MonsterBases(table.pMonStatsTxt[id]).Immunities(zone.absoluteDepth);
+    };
+    if (BossZone(zone.kind)) {
+        for (int id : RoguelikeBosses::Roster(zone.classId, zone.bossFormation)) include(id);
+    } else {
+        for (unsigned i = 0; i < zone.monsterClassCount; ++i) include(zone.monsterClasses[i]);
+    }
+    return mask;
+}
 bool FormatChoiceName(wchar_t (&text)[2048], const wchar_t* monsterName,
     const Pending::Zone& zone, bool townEntry, const sgptDataTable& table, int target) {
     const wchar_t* displayName = monsterName;
@@ -8649,10 +8692,13 @@ bool FormatChoiceName(wchar_t (&text)[2048], const wchar_t* monsterName,
             const auto plan = EncounterPlan(zone.absoluteDepth,
                 runPlayer->dwTxtFileNo, target, zone.classId, zone.density, zone.encounter);
             request.twin = plan.hunters != 0;
+            request.extraEnemies = plan.hunters + plan.mercenaries;
             request.company = plan.company ? plan.company->name : nullptr;
             request.reinforcement = plan.reinforcement ? plan.reinforcement->name : nullptr;
         }
         request.mapTiles = AuthoredMapTiles(table, target);
+        request.layout = PortalLayout(table, target);
+        request.extraEnemies += ExtraBossCount(zone.affixes);
         request.depth = zone.absoluteDepth;
         request.quality = zone.affixes.quality;
         request.monsterPrefix = hasPrefix ? prefixName : nullptr;
@@ -8666,6 +8712,8 @@ bool FormatChoiceName(wchar_t (&text)[2048], const wchar_t* monsterName,
             zone.affixes.rewardBonusBP : RoguelikeLoot::DepthReward(
                 zone.affixes.rewardBonusBP, zone.absoluteDepth, RoguelikeLoot::kBasisPoints);
     }
+    if (!townEntry && (zone.kind == Pending::ZoneKind::Monster || BossZone(zone.kind)))
+        request.immunities = PortalImmunities(table, zone);
     request.monsterName = displayName;
     return RoguelikePortalLabels::Format(request, text, 2048);
 }
@@ -14747,25 +14795,16 @@ bool HasCampaignThemes(const sgptDataTable& table) {
     return acts == RoguelikeProgression::allCampaignActs;
 }
 bool ReadArenaLayouts(const sgptDataTable& table, ArenaLayouts& layouts) {
-    // Compiled LvlPrest: LevelId=0x04, Files=0x40, File1=0x44 (60 bytes).
-    constexpr size_t size = 0x1B0;
-    const auto* presets = table.pLvlPrest;
-    if (!presets || table.dwLvlPrestRecs < 121 || table.dwLvlPrestRecs > 8192 ||
-        !Readable(presets, size * table.dwLvlPrestRecs)) return false;
+    if (!ArenaPresetsReadable(table)) return false;
     std::array<std::string_view, 121> files{};
     layouts.ids.fill(-1);
     unsigned count = 0, populated = 0;
     for (DWORD i = 0; i < table.dwLvlPrestRecs; ++i) {
-        const BYTE* row = presets + size * i;
+        const BYTE* row = table.pLvlPrest + kArenaPresetSize * i;
         const DWORD level = *reinterpret_cast<const DWORD*>(row + 4);
         if (!RoguelikeProgression::IsArenaRow(level) || UberArena(level)) continue;
-        if (layouts.ids[level] >= 0 || *reinterpret_cast<const DWORD*>(row + 0x40) != 1)
-            return false;
-        const char* path = reinterpret_cast<const char*>(row + 0x44);
-        const size_t length = strnlen_s(path, 60);
-        if (length < 5 || length >= 60 || _stricmp(path + length - 4, ".ds1") != 0)
-            return false;
-        const std::string_view file(path, length);
+        const auto file = ArenaPresetFile(row);
+        if (layouts.ids[level] >= 0 || file.empty()) return false;
         const auto match = std::find(files.begin(), files.begin() + count, file);
         layouts.ids[level] = static_cast<int>(match - files.begin());
         DWORD width, height;

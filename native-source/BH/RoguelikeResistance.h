@@ -81,4 +81,34 @@ constexpr bool InterpolateMonsterResistance(int normal, int nightmare, int hell,
     value = start + static_cast<int>(offset);
     return true;
 }
+
+// S14 MonStats order matches D2Client's six immunity labels. Use the same
+// signed, depth-adjusted base for the portal preview and the spawning unit.
+struct MonsterBases {
+    std::uint16_t normal[6], nightmare[6], hell[6];
+
+    template<class Row>
+    explicit MonsterBases(const Row& row) noexcept
+        : normal{row.wResDmg, row.wResMagic, row.wResFire,
+                 row.wResLight, row.wResCold, row.wResPoison},
+          nightmare{row.wResDmg_N, row.wResMagic_N, row.wResFire_N,
+                    row.wResLight_N, row.wResCold_N, row.wResPoison_N},
+          hell{row.wResDmg_H, row.wResMagic_H, row.wResFire_H,
+               row.wResLight_H, row.wResCold_H, row.wResPoiosn_H} {}
+
+    bool AtDepth(unsigned index, int depth, int& value) const noexcept {
+        return InterpolateMonsterResistance(DecodeMonsterResistanceWord(normal[index]),
+            DecodeMonsterResistanceWord(nightmare[index]), DecodeMonsterResistanceWord(hell[index]),
+            depth > 99 ? 99 : depth, value);
+    }
+
+    unsigned Immunities(int depth) const noexcept {
+        unsigned mask = 0;
+        for (unsigned i = 0; i < 6; ++i) {
+            int value;
+            if (AtDepth(i, depth, value) && value >= 100) mask |= 1u << i;
+        }
+        return mask;
+    }
+};
 } // namespace RoguelikeResistance

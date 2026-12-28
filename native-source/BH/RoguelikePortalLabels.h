@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cwchar>
+#include <string_view>
 
 namespace RoguelikePortalLabels {
 inline constexpr wchar_t ForgeZoneName[] = L"Altar of Rememberance";
@@ -22,6 +23,9 @@ struct Request {
     int density = 0;
     int depth = 1;
     std::uint64_t mapTiles = 0;
+    std::string_view layout;
+    unsigned extraEnemies = 0;
+    unsigned immunities = 0;
     const RoguelikeAffixes::NativeStat* stats = nullptr;
     unsigned statCount = 0;
     const wchar_t* reward = nullptr;
@@ -259,6 +263,39 @@ inline const wchar_t* MapSize(std::uint64_t tiles) {
     return L"Large";
 }
 
+// Typical initial population at density 2000, fitted to S14 whole-area
+// censuses. Equal-sized presets can have very different spawnable surfaces.
+struct PopulationBand { double low, high; };
+inline PopulationBand PopulationAt2000(std::string_view file, std::uint64_t tiles) {
+    if (file == "RogueTower13.ds1") return {8, 16};
+    if (file == "RogC-countess.ds1" || file == "RogC-imperial.ds1" ||
+        (tiles > 64 && tiles <= 144)) return {0, 0}; // Usually the minimum fill.
+    if (file == "RogC-cave.ds1" || file == "RogC-cavetwo.ds1" ||
+        file == "RogHeart.ds1") return {44, 64};
+    if (file == "RogC-cavefive.ds1" || file.substr(0, 10) == "RogC-chaos") return {15, 26};
+    if (file == "RogTombE.ds1" || file == "RogC-tombtheme.ds1") return {6, 10};
+    if (file == "RogC-arreattop.ds1") return {36, 64};
+    if (file == "RogC-courtyard.ds1") return {14, 40};
+    if (tiles <= 304 || file == "RogC-sewer.ds1") return {12, 21};
+    return {tiles * 0.030, tiles * 0.075};
+}
+
+inline bool AppendImmunities(wchar_t* output, std::size_t capacity,
+    std::size_t& length, unsigned mask) {
+    if (!mask) return true;
+    // S14 D2Client +D34EC: stat order and color indices from monster hover.
+    constexpr wchar_t colors[] = L"481932";
+    constexpr const wchar_t* names[] = {L"Physical", L"Magic", L"Fire", L"Lightning", L"Cold", L"Poison"};
+    bool first = true;
+    for (unsigned i = 0; i < 6; ++i) {
+        if (!(mask & (1u << i))) continue;
+        if (!AppendText(output, capacity, length, first ? L"Immunities: " : L", ") ||
+            !AppendColoredLabel(output, capacity, length, colors[i], names[i])) return false;
+        first = false;
+    }
+    return AppendChar(output, capacity, length, L'\n');
+}
+
 inline bool AppendMonsterArea(wchar_t* output, std::size_t capacity,
     std::size_t& length, const Request& request) {
     if (request.mapTiles &&
@@ -267,13 +304,13 @@ inline bool AppendMonsterArea(wchar_t* output, std::size_t capacity,
     if (!AppendText(output, capacity, length, L"Area")) return false;
     if (!request.mapTiles || request.density <= 0) return true;
 
-    // Live censuses gave a median observed/estimated ratio near 1 with
-    // this scaling. Walkable space and pack rolls are unknown before entry.
-    const auto estimate = std::llround(std::sqrt(
-        static_cast<double>(request.mapTiles) * request.density / 1000.0));
-    const auto minimum = RoguelikeProgression::MinimumPackAtDepth(request.depth);
+    const auto band = PopulationAt2000(request.layout, request.mapTiles);
+    const double scale = std::pow(request.density / 2000.0, 0.75);
+    const unsigned minimum = RoguelikeProgression::MinimumPackAtDepth(request.depth);
+    const unsigned low = (std::max)(minimum, static_cast<unsigned>(std::floor(band.low * scale)));
+    const unsigned high = (std::max)(minimum + 2, static_cast<unsigned>(std::ceil(band.high * scale)));
     const int written = std::swprintf(output + length, capacity - length,
-        L" (~%lld enemies)", (std::max<long long>)(minimum, estimate));
+        L" (~%u-%u enemies)", low + request.extraEnemies, high + request.extraEnemies);
     if (written < 0 || static_cast<std::size_t>(written) >= capacity - length)
         return false;
     length += static_cast<std::size_t>(written);
@@ -353,7 +390,8 @@ inline bool Format(const Request& request, wchar_t* output,
             !AppendMonsterArea(output, capacity, length, request) ||
             !AppendChar(output, capacity, length, L'\n')) return fail();
     }
-    if (!AppendColor(output, capacity, length, monsterColor) ||
+    if (!AppendImmunities(output, capacity, length, request.immunities) ||
+        !AppendColor(output, capacity, length, monsterColor) ||
         !AppendMonsterName(output, capacity, length, request) ||
         (IsImmuneWispEncounter(request.bossClassId) &&
             !AppendText(output, capacity, length, L", \u00ffc1Dangerous!")) ||
