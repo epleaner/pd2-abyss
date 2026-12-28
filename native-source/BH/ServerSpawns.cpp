@@ -73,7 +73,7 @@ namespace ServerSpawns {
     void AwardRecoveredFinale(void* game, UnitAny* boss, int level);
     void TryCompleteClear(void* game, int level, UnitAny* starter = nullptr);
     void RestoreRoguelikeZones(bool saveSnapshot);
-    void HandleRunDeath();
+    void HandleRunDeath(bool exiting = false);
     bool IsRunHostile(UnitAny* defender);
     bool SelectVanillaEncounterPool(unsigned depth, std::minstd_rand& random,
         const std::array<std::uint16_t, 2>& excludedPrimaries,
@@ -379,6 +379,7 @@ int mapMonsterSampleBefore = 0;
 int mapMonsterSampleAfter = 0;
 std::atomic<void*> runGame{nullptr};
 std::atomic<bool> runDeathHandled{false};
+std::atomic<bool> runDeathPending{false};
 UnitAny* runPlayer = nullptr; // Server-thread only; cleared before game teardown.
 std::string runEpoch;
 std::string runCharacterName; // Owned while the player record is valid; used during teardown.
@@ -15965,6 +15966,9 @@ void RestoreRoguelikeZones(bool saveSnapshot) {
     if (saveSnapshot) AbyssTelemetry::Outcome(AbyssTelemetry::Exit);
     if (!saveSnapshot) {
         snapshotStatus["reason"] = "softcore_death_reset";
+    } else if (runDeathPending.load()) {
+        snapshotStatus["reason"] = "softcore_death_unresolved";
+        snapshotStatus["death_reset_error"] = runError;
     } else if (runResume.active) {
         snapshotStatus["reason"] = "resume_in_progress; existing snapshot preserved";
     } else if (!previousGame || !previousPlayer || runEpoch.empty()) {
@@ -15996,6 +16000,7 @@ void RestoreRoguelikeZones(bool saveSnapshot) {
     // this game and must still reject a surviving state 0xc6 list.
     if (saveSnapshot) depthSession.EndSession();
     runGame.store(nullptr, std::memory_order_release);
+    runDeathPending.store(false);
     remainingMonstersChat.store(0, std::memory_order_release);
     runDeathHandled.store(false, std::memory_order_release);
     runStarterSettled.store(false, std::memory_order_release);
@@ -16060,6 +16065,9 @@ void RestoreRoguelikeZones(bool saveSnapshot) {
     if (saveSnapshot) ForgetRunOwnedObjects();
 }
 void RestoreRoguelikeZones() {
+    // Explicit exit can run before the frame callback. Never access a torn-down player.
+    if (IsGameReady() && ObservationTelemetry::MatchesContext(runEpoch, runGame.load(), runPlayer))
+        HandleRunDeath(true);
     autoEntrance.store(AutoEntrance::Waiting, std::memory_order_release);
     RestoreRoguelikeZones(true);
 }
@@ -16402,19 +16410,15 @@ bool CreateDeathStarterKit(const DeathBindings& bound, void* game,
     }
     return true;
 }
-void HandleRunDeath() {
+void HandleRunDeath(bool exiting) {
     void* game = runGame.load(std::memory_order_acquire);
     UnitAny* player = runPlayer;
-    if (game && Readable(player, sizeof(UnitAny)) &&
-        (player->dwMode == PLAYER_MODE_DEATH ||
-         player->dwMode == PLAYER_MODE_DEAD))
-        depthSnapshot.store({}, std::memory_order_release);
     if (!game || !Readable(player, sizeof(UnitAny))) return;
-    if (player->dwMode != PLAYER_MODE_DEAD) {
-        if (player->dwMode != PLAYER_MODE_DEATH)
-            runDeathHandled.store(false, std::memory_order_release);
-        return;
-    }
+    const bool dying = player->dwMode == PLAYER_MODE_DEATH;
+    const bool dead = player->dwMode == PLAYER_MODE_DEAD;
+    const bool returned = !dying && !dead && runDeathPending.load() && PortalArea(player, 1);
+    if (!dying && !dead && !returned) return;
+    depthSnapshot.store({}, std::memory_order_release);
     if (runDeathHandled.load(std::memory_order_acquire)) return;
     AbyssTelemetry::Outcome(AbyssTelemetry::Death);
     const auto mode = CharacterState::GetDeathMode(player);
@@ -16423,6 +16427,10 @@ void HandleRunDeath() {
         OutputDebugStringA("Roguelike death reset skipped: character mode unavailable\n");
         return;
     }
+    // Remember a confirmed death across Escape. Normally wait for corpse
+    // creation so the game does not transfer the new starter gear to it.
+    runDeathPending.store(true);
+    if (dying && !exiting) return;
     DeathBindings bound;
     DeathPlan plan;
     std::string error;
@@ -16443,7 +16451,8 @@ void HandleRunDeath() {
         OutputDebugStringA(("Roguelike death inventory reset failed: " +
             error + "\n").c_str());
     const bool reset = inventoryReset &&
-        CharacterState::ResetToLevelOne(game, player, error);
+        CharacterState::ResetToLevelOne(game, player, error) &&
+        (!returned || CharacterState::RestoreLevelOneLife(game, player, error));
     if (inventoryReset && !reset)
         OutputDebugStringA(("Roguelike Softcore progression reset failed: " +
             error + "\n").c_str());
