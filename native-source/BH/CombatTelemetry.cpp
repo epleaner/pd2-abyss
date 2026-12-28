@@ -2,6 +2,7 @@
 #include "CombatTelemetry.h"
 #include "ObservationTelemetry.h"
 #include "ServerMonsters.h"
+#include "ServerSpawns.h"
 #include "Constants.h"
 #include "LabProfile.h"
 #include "D2Ptrs.h"
@@ -385,10 +386,16 @@ void __fastcall KillHook(void* game, UnitAny* defender, UnitAny* attacker, int p
         defender && Tracked(Identify(defender)) && Covered();
     auto listener = runListener.load(std::memory_order_acquire);
     DWORD beforeRun = listener && defender ? defender->dwMode : 0;
+    const bool protect = listener && defender && defender->dwType == UNIT_PLAYER &&
+        ServerSpawns::ProtectWaypointDeath(game, defender);
+    const int xp = protect ? D2COMMON_GetBaseStatSigned(defender, STAT_EXP, 0) : 0;
+    const int bank = protect ? D2COMMON_GetBaseStatSigned(defender, STAT_GOLDBANK, 0) : 0;
     Key target = record ? Identify(defender) : Missing();
     Key source = record ? Identify(attacker) : Missing();
     DWORD before = record ? defender->dwMode : 0;
     originalKill(game, defender, attacker, petKill);
+    if (protect && (defender->dwMode == PLAYER_MODE_DEATH || defender->dwMode == PLAYER_MODE_DEAD))
+        ServerSpawns::PreserveWaypointStats(defender, xp, bank);
     if (listener && defender && beforeRun != defender->dwMode &&
         ((defender->dwType == UNIT_MONSTER &&
           (defender->dwMode == NPC_MODE_DEATH || defender->dwMode == NPC_MODE_DEAD)) ||

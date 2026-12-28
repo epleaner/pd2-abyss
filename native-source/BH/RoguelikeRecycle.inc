@@ -138,6 +138,10 @@ Action ObjectAction(int source, UnitAny* unit) {
 
 Action Classify(UnitAny* player, int source, Room1* room, UnitAny* unit) {
     if (unit == player || unit->dwType == UNIT_TILE) return Action::Keep;
+    // Native corpse nodes outlive equipment pickup. Never free player units.
+    if (unit->dwType == UNIT_PLAYER && (unit->dwFlags2 & 0x04000000) &&
+        Readable(unit->pInventory, sizeof(Inventory)) && !unit->pInventory->pFirstItem)
+        return Action::Keep;
     if (unit->dwType == UNIT_MONSTER && Companion(unit)) return Action::Keep;
     if (unit->dwType == UNIT_OBJECT) {
         const Action action = ObjectAction(source, unit);

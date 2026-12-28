@@ -74,7 +74,10 @@ namespace ServerSpawns {
     void TryCompleteClear(void* game, int level, UnitAny* starter = nullptr);
     void RestoreRoguelikeZones(bool saveSnapshot);
     void HandleRunDeath(bool exiting = false);
-    bool RecoverSavedCorpse(void* game, UnitAny* player, bool& recovered, std::string& error);
+    bool RecoverSavedCorpse(void* game, UnitAny* player, bool waypoint, bool& recovered, std::string& error);
+    bool HasWaypointCorpse(UnitAny* player);
+    bool MoveWaypointCorpses(void* game, UnitAny* player, std::string& error);
+    bool SettleWaypointDeath(void* game, UnitAny* player);
     bool IsRunHostile(UnitAny* defender);
     bool SelectVanillaEncounterPool(unsigned depth, std::minstd_rand& random,
         const std::array<std::uint16_t, 2>& excludedPrimaries,
@@ -161,6 +164,7 @@ struct Pending {
         RoguelikeBosses::Formation bossFormation{};
         bool bossDeathLootPaid = false;
         bool bossRewardsPaid = false;
+        bool waypointBoss = false;
         int lootScaleBP = 0;
         bool legacySummit = false; // Only an existing optional-event route may retain the old Summit.
         int absoluteDepth = 0;
@@ -218,6 +222,10 @@ std::map<int, std::string> selectedTriggerEpochBySource;
 std::array<int, 255> runRouteNext{};
 std::array<int, 255> runRouteParent{};
 struct RunResumeState {
+    int waypointDepth = 0;
+    bool waypointPending = false;
+    bool waypointCorpse = false;
+    json waypoint;
     RoguelikeLoot::SetDiscoveries setPieces;
     bool active = false;
     bool rootCleared = false;
@@ -294,6 +302,7 @@ struct ZoneSlot {
     RoguelikeBosses::Formation bossFormation{};
     bool bossDeathLootPaid = false;
     bool bossRewardsPaid = false;
+    bool waypointBoss = false;
     int lootScaleBP = 0;
     json fortifiedPack; // Server identities at construction, not snapshot state.
     json encounter;
@@ -387,6 +396,9 @@ std::string runEpoch;
 std::string runCharacterName; // Owned while the player record is valid; used during teardown.
 DWORD runCharacterClass = 0;
 std::atomic<int> runStage{0};
+int waypointDepth = 0;
+json waypointZone;
+constexpr bool WaypointMilestone(int depth) { return depth > 0 && depth % 10 == 0; }
 // A normal client skill selection is required; keep its temporary skill stable.
 std::atomic<bool> runAuraPending{false};
 enum class RunAuraCastState : int { Idle, Send, Sent, Failed };
@@ -785,6 +797,10 @@ constexpr DWORD kEvilUrnClass = 466;
 bool AttachEvilUrnOperator(BYTE* server);
 constexpr DWORD kImbueAltarClass = 376;
 bool AttachImbueAltarOperator(BYTE* server);
+constexpr DWORD kWaypointClass = 119;
+bool AttachWaypointOperator(BYTE* server);
+DWORD waypointObjectId = 0; // Server-thread only, scoped to the current cleared room.
+void ResetWaypointObject() { waypointObjectId = 0; }
 constexpr DWORD kMalusClass = 108;
 bool AttachMalusOperator(BYTE* server);
 bool AttachTreasureTowerCasts(BYTE* server, BYTE* client);
@@ -1051,6 +1067,10 @@ __declspec(naked) void MarketAlternateFallbackPageHook() {
 }
 using SetUnitStat = void (__stdcall*)(UnitAny*, DWORD, int, WORD);
 SetUnitStat setNativeItemStat = nullptr;
+void LoseCarriedGold(UnitAny* player) {
+    if (D2COMMON_GetBaseStatSigned(player, STAT_GOLD, 0))
+        setNativeItemStat(player, STAT_GOLD, 0, 0);
+}
 BYTE __stdcall MarketStorePageHook(UnitAny* item) {
     if (Readable(item, sizeof(UnitAny)) && item->dwType == UNIT_ITEM) {
         const ItemsTxt* base = D2COMMON_GetItemText(item->dwTxtFileNo);
@@ -2232,6 +2252,7 @@ bool InstallChoiceNames(std::string& error) {
         !AttachArmoryRackOperators(gameImage) ||
         !AttachEvilUrnOperator(gameImage) ||
         !AttachImbueAltarOperator(gameImage) ||
+        !AttachWaypointOperator(gameImage) ||
         !AttachMalusOperator(gameImage) ||
         !AttachTreasureTowerCasts(gameImage, client) ||
         DetourAttach(&originalMonsterHeal, reinterpret_cast<void*>(MonsterHealHook)) != NO_ERROR ||
@@ -5116,6 +5137,8 @@ json InspectLevels(void* game, UnitAny* player, const Pending& request) {
             {"shrine_expiry_frames", std::move(shrineExpiry)}, {"server_frame", auraFrame},
             {"mercenary", InspectLiveMerc(game, player)},
             {"root_level", runRootLevel},
+            {"waypoint_depth", waypointDepth},
+            {"waypoint_boss", source < 255 && zoneSlots[source].waypointBoss},
             {"abyss_entry_voice", abyssEntryVoice.load(std::memory_order_acquire)},
             {"last_portal_sound", lastPortalSound.load()},
             {"stage", runStage.load(std::memory_order_acquire)},
@@ -6782,7 +6805,10 @@ bool RetireZonePlayer(void* game, UnitAny* player, int source, std::string& erro
     if (game && player && !ValidateDepthOwner(game, player, error))
         return false;
     if (!mapPlayerAppliedArea && !depthMagic.area) return true;
-    if (!game || !player || !PortalArea(player, source) ||
+    const bool escaped = waypointDepth && runDeathPending.load() &&
+        game == runGame.load() && player == runPlayer && source == runStage.load() &&
+        PortalArea(player, 1);
+    if (!game || !player || (!escaped && !PortalArea(player, source)) ||
         (mapPlayerAppliedArea &&
          (mapMonsterGame != game || mapPlayerAppliedArea != source))) {
         error = "prior zone player-affix owner changed"; return false;
@@ -7152,6 +7178,7 @@ json ConfigureZone(void* game, UnitAny* player, const Pending& request,
     slot.selectedClassId = zone.classId;
     slot.bossDeathLootPaid = zone.bossDeathLootPaid;
     slot.bossRewardsPaid = zone.bossRewardsPaid;
+    slot.waypointBoss = zone.waypointBoss;
     slot.lootScaleBP = zone.lootScaleBP;
     slot.replayCombat = zone.replayCombat;
     slot.selectedMonsterClasses = zone.monsterClasses;
@@ -8490,6 +8517,7 @@ bool FormatChoiceName(wchar_t (&text)[2048], const wchar_t* monsterName,
         request.kind = RoguelikePortalLabels::Kind::Boss;
         request.bossClassId = zone.classId;
         request.uber = UberOffer(zone);
+        request.waypoint = zone.waypointBoss;
     } else {
         request.kind = RoguelikePortalLabels::Kind::Monster;
         if (runPlayer) {
@@ -8747,13 +8775,14 @@ bool RollbackForgeObjects(void* game, UnitAny* player, int level,
     }
     return complete;
 }
-// Generic S13 D2Game unit constructor (RVA E1D90), not the paired portal constructor.
+bool RunObjectClass(DWORD id) {
+    return id == 60 || id == 193 || id == kWaypointClass || id == kImbueAltarClass ||
+        id == kMalusClass || id == kEvilUrnClass || IsArmoryRackClass(id);
+}
 bool RecordRunOwnedObject(void* game, UnitAny* player, UnitAny* unit, int area) {
     if (!game || !player || !unit || area < 1 || area >= 255 ||
         !Readable(unit, sizeof(UnitAny)) || unit->dwType != UNIT_OBJECT ||
-        (unit->dwTxtFileNo != 60 && unit->dwTxtFileNo != 193 &&
-         unit->dwTxtFileNo != kImbueAltarClass && unit->dwTxtFileNo != kMalusClass &&
-         unit->dwTxtFileNo != kEvilUrnClass && !IsArmoryRackClass(unit->dwTxtFileNo)) ||
+        !RunObjectClass(unit->dwTxtFileNo) ||
         !unit->pObjectPath ||
         !Readable(unit->pObjectPath, sizeof(ObjectPath)) ||
         (unit->dwTxtFileNo == 193 &&
@@ -8912,9 +8941,7 @@ bool RemoveOwnedObject(void* game, UnitAny* player, DWORD id, UnitAny* expected,
     HMODULE server = GetModuleHandleA("D2Game.dll");
     if (!server) return fail("game_module_unavailable");
     if (!expected || !Readable(expected, sizeof(UnitAny)) ||
-        (expected->dwTxtFileNo != 60 && expected->dwTxtFileNo != 193 &&
-         expected->dwTxtFileNo != kImbueAltarClass && expected->dwTxtFileNo != kMalusClass &&
-         expected->dwTxtFileNo != kEvilUrnClass && !IsArmoryRackClass(expected->dwTxtFileNo)) ||
+        !RunObjectClass(expected->dwTxtFileNo) ||
         !player || !player->pPlayerData ||
         !Readable(player->pPlayerData, 0xA0) || !player->pPlayerData->pClient ||
         !Readable(player->pPlayerData->pClient, 0x1C4))
@@ -8978,6 +9005,7 @@ bool ReleaseSelectedTarget(UnitAny* player) {
 }
 void ForgetRunOwnedObjectAt(size_t index) {
     if (index >= runOwnedObjectCount) return;
+    if (runOwnedObjects[index].classId == kWaypointClass) ResetWaypointObject();
     for (size_t next = index + 1; next < runOwnedObjectCount; ++next)
         runOwnedObjects[next - 1] = runOwnedObjects[next];
     runOwnedObjects[--runOwnedObjectCount] = {};
@@ -9746,6 +9774,7 @@ bool RefreshMarketInventory(void* game, const std::array<int, 4>& classes) {
 #include "RoguelikeArmoryRacks.inc"
 #include "RoguelikeImbueItem.inc"
 #include "RoguelikeImbueAltar.inc"
+#include "RoguelikeWaypoint.inc"
 #include "RoguelikeEvilUrns.inc"
 #include "RoguelikeMalus.inc"
 #include "RoguelikeTreasureFallen.inc"
@@ -11026,6 +11055,10 @@ bool RunItemPacketLocation(const BYTE* packet, UnitAny* player, UnitAny* item,
     if (beltPacket) return x == 0 && y == 0;
     return x == player->pPath->xPos && y == player->pPath->yPos;
 }
+bool CanArmPortalReroll(int clearedDepth) {
+    // No scroll, Edict or Uber ticket can replace the mandatory fight.
+    return clearedDepth == INT_MAX || !WaypointMilestone(clearedDepth + 1);
+}
 int RunItemUseHook(void* game, UnitAny* player, BYTE* packet, int size,
     bool beltPacket) {
     Chat original = beltPacket ? originalUseBeltItem : originalUseItem;
@@ -11073,6 +11106,9 @@ int RunItemUseHook(void* game, UnitAny* player, BYTE* packet, int size,
     const int source = runStage.load(std::memory_order_acquire);
     if (source < 13 || source > 254 || !runCleared[source]) {
         runItemUseStatus = 9; return 3;
+    }
+    if (!CanArmPortalReroll(zoneSlots[source].absoluteDepth)) {
+        runItemUseStatus = 4; return 3;
     }
     RoguelikeUber::Reservation reservation{};
     if (ticket) {
@@ -11806,6 +11842,9 @@ json ArmRun(void* game, UnitAny* player, const Pending& request) {
     runRouteNext.fill(-1);
     runRouteParent.fill(-1);
     runSetPieces.reset();
+    waypointDepth = 0;
+    waypointZone = nullptr;
+    ResetWaypointObject();
     runResume = {};
     {
         std::lock_guard<std::mutex> lock(mutex);
@@ -12048,6 +12087,7 @@ json ZoneSnapshot(const Pending::Zone& zone, bool cleared,
         {"uber_tier", zone.uberTier},
         {"boss_death_loot_paid", zone.bossDeathLootPaid},
         {"boss_rewards_paid", zone.bossRewardsPaid},
+        {"waypoint_boss", zone.waypointBoss},
         {"loot_scale_bp", zone.lootScaleBP},
         {"replay_combat", zone.replayCombat},
         {"monster_classes", std::move(monsterClasses)},
@@ -12347,6 +12387,12 @@ bool ReadZoneSnapshot(const json& value, int expectedLevel, int legacyDepth,
         (!zone.testOnly && depth != (std::min)(99, zone.absoluteDepth))) {
         return false;
     }
+    if (value.contains("waypoint_boss")) {
+        if (!value["waypoint_boss"].is_boolean()) return false;
+        zone.waypointBoss = value["waypoint_boss"].get<bool>();
+        if (zone.waypointBoss && (!WaypointMilestone(zone.absoluteDepth) ||
+            zone.kind != Pending::ZoneKind::Boss)) return false;
+    }
     cleared = value["cleared"].get<bool>();
     // A noncombat clear means entry progress. Its remaining actors and exits
     // still need reconstruction from the saved per-claim ledgers.
@@ -12478,6 +12524,23 @@ bool RestoreSetPieces(const json& snapshot, RoguelikeLoot::SetDiscoveries& piece
         if (!id.is_number_integer() || id < 0 || id >= pieces.size()) return false;
         pieces.set(id.get<unsigned>());
     }
+    return true;
+}
+bool PrepareWaypointResume(RunResumeState& saved, std::string& error) {
+    int level;
+    saved.zone = {};
+    saved.chestSettled = {};
+    saved.chestUniqueCount = 0;
+    if (!SnapshotInteger(saved.waypoint, "level", 13, 254, level) ||
+        !IsRunArenaLevel(level) || !ReadZoneSnapshot(saved.waypoint, level, 0, saved) ||
+        !saved.zone.waypointBoss || !saved.zone.resumeCleared) {
+        error = "invalid saved waypoint encounter";
+        return false;
+    }
+    saved.rootLevel = level;
+    saved.waypointDepth = saved.zone.absoluteDepth;
+    saved.waypointPending = true;
+    saved.offers.clear();
     return true;
 }
 bool ParseRunSnapshot(const json& snapshot, UnitAny* player,
@@ -12638,6 +12701,26 @@ bool ParseRunSnapshot(const json& snapshot, UnitAny* player,
     for (auto& offer : resume.offers) if (!relocate(offer)) return false;
     resume.rootLevel = active == 20 ? 20 : resume.zone.level;
     resume.starterSettled = snapshot["starter_settled"].get<bool>();
+    if (snapshot.contains("waypoint")) {
+        RunResumeState checkpoint;
+        checkpoint.waypoint = snapshot["waypoint"];
+        if (!PrepareWaypointResume(checkpoint, error)) return false;
+        if (active == 20 || checkpoint.waypointDepth > resume.zone.absoluteDepth ||
+            !snapshot.contains("waypoint_pending") || !snapshot["waypoint_pending"].is_boolean() ||
+            !snapshot.contains("waypoint_corpse") || !snapshot["waypoint_corpse"].is_boolean()) {
+            error = "saved waypoint is inconsistent with the route"; return false;
+        }
+        resume.waypoint = std::move(checkpoint.waypoint);
+        resume.waypointDepth = checkpoint.waypointDepth;
+        resume.waypointPending = snapshot["waypoint_pending"].get<bool>();
+        resume.waypointCorpse = snapshot["waypoint_corpse"].get<bool>();
+        if (resume.waypointPending && !PrepareWaypointResume(resume, error)) return false;
+    }
+    // A pre-waypoint save may have ordinary exits leading to a milestone.
+    if (active != 20 && resume.zone.absoluteDepth < INT_MAX &&
+        WaypointMilestone(resume.zone.absoluteDepth + 1) &&
+        (resume.offers.size() != 1 || !resume.offers.front().waypointBoss))
+        resume.offers.clear();
     error.clear();
     return true;
 }
@@ -12698,6 +12781,22 @@ bool LoadRunSnapshot(UnitAny* player, std::shared_ptr<RunResumeState>& saved,
 }
 // Only the server pulse uses the cache. Clean exit always writes through.
 std::string liveCheckpointBytes;
+bool WriteRunSnapshot(const std::string& path, const json& snapshot, bool liveSave,
+    std::string& error);
+bool SaveWaypointDeath(std::string& error) {
+    std::string path;
+    if (!waypointDepth || !RunSnapshotPath(runCharacterName, path)) {
+        error = "waypoint death has no character route"; return false;
+    }
+    const int level = waypointZone.at("level").get<int>();
+    const json edge = {{"from", 1}, {"to", level}, {"zone", waypointZone}};
+    const json snapshot = {{"version", 4}, {"character", runCharacterName},
+        {"character_class", runCharacterClass}, {"active_level", level}, {"root_cleared", true},
+        {"starter_settled", true}, {"set_pieces", SavedSetPieces()}, {"edges", json::array({edge})},
+        {"waypoint", waypointZone}, {"waypoint_pending", true}, {"waypoint_corpse", true}};
+    liveCheckpointBytes.clear();
+    return WriteRunSnapshot(path, snapshot, false, error);
+}
 bool SaveRunSnapshot(void* game, UnitAny* player, std::string& error, bool liveSave = false) {
     if (runResume.active) return true; // Preserve the prior complete route during reconstruction.
     if (!game || runGame.load(std::memory_order_acquire) != game ||
@@ -12749,6 +12848,7 @@ bool SaveRunSnapshot(void* game, UnitAny* player, std::string& error, bool liveS
         zone.uberTier = slot.uberTier;
         zone.bossDeathLootPaid = slot.bossDeathLootPaid;
         zone.bossRewardsPaid = slot.bossRewardsPaid;
+        zone.waypointBoss = slot.waypointBoss;
         zone.lootScaleBP = slot.lootScaleBP;
         zone.replayCombat = !runCleared[to] && (slot.replayCombat || slot.killedHostile);
         zone.secondOtherShrine = slot.secondOtherShrine;
@@ -12795,6 +12895,14 @@ bool SaveRunSnapshot(void* game, UnitAny* player, std::string& error, bool liveS
         {"active_level", to}, {"root_cleared", runCleared[to]},
         {"starter_settled", runStarterSettled.load(std::memory_order_acquire)},
         {"set_pieces", SavedSetPieces()}, {"edges", json::array()}};
+    if (waypointDepth) {
+        if (to != 20 && zoneSlots[to].waypointBoss && runCleared[to] &&
+            zoneSlots[to].absoluteDepth == waypointDepth)
+            waypointZone = edge.at("zone");
+        snapshot["waypoint"] = waypointZone;
+        snapshot["waypoint_pending"] = false;
+        snapshot["waypoint_corpse"] = ServerSpawns::HasWaypointCorpse(player);
+    }
     snapshot["edges"].push_back(std::move(edge));
     snapshot["character_class"] = runCharacterClass;
     // Read the current jobs, not the original roll: paid rerolls can change
@@ -12813,6 +12921,10 @@ bool SaveRunSnapshot(void* game, UnitAny* player, std::string& error, bool liveS
     for (const auto& job : live) {
         if (job) offers.push_back(ZoneSnapshot(*job->zoneJob, false, {}, {}, 0));
     }
+    return WriteRunSnapshot(path, snapshot, liveSave, error);
+}
+bool WriteRunSnapshot(const std::string& path, const json& snapshot, bool liveSave,
+    std::string& error) {
     std::string bytes = snapshot.dump();
     if (liveSave && bytes == liveCheckpointBytes) return true;
     const std::string temporary = path + ".tmp";
@@ -12840,6 +12952,20 @@ bool SaveRunSnapshot(void* game, UnitAny* player, std::string& error, bool liveS
     if (liveSave) liveCheckpointBytes = std::move(bytes);
     error.clear();
     return true;
+}
+void ActivateWaypoint(int depth) {
+    const int level = runStage.load();
+    if (!IsRunArenaLevel(level) || !runCleared[level] || !zoneSlots[level].waypointBoss ||
+        zoneSlots[level].absoluteDepth != depth || depth <= waypointDepth) return;
+    const int previous = waypointDepth;
+    auto priorZone = std::move(waypointZone);
+    waypointDepth = depth;
+    std::string error;
+    if (!SaveRunSnapshot(runGame.load(), runPlayer, error, true) || waypointZone.is_null()) {
+        waypointDepth = previous;
+        waypointZone = std::move(priorZone);
+        runError = "waypoint activation failed: " + error;
+    }
 }
 void CheckpointLivingRun(void* game, UnitAny* player) {
     const int level = runStage.load(std::memory_order_acquire);
@@ -12942,9 +13068,15 @@ json StartTownRun(void* game, UnitAny* player, bool automatic = false) {
         return Failure("saved route snapshot unavailable: " + error);
     if (saved) {
         bool recovered = false;
-        if (!ServerSpawns::RecoverSavedCorpse(game, player, recovered, error))
+        const bool waypoint = saved->waypointDepth != 0;
+        if (!ServerSpawns::RecoverSavedCorpse(game, player, waypoint, recovered, error))
             return Failure("saved death recovery failed: " + error);
-        if (recovered) saved.reset();
+        if (recovered && !waypoint) saved.reset();
+        else if (recovered && !saved->waypointPending && !saved->waypointCorpse) {
+            if (!PrepareWaypointResume(*saved, error))
+                return Failure("saved waypoint recovery failed: " + error);
+            LoseCarriedGold(player);
+        }
     }
     liveCheckpointBytes.clear();
     const int rootLevel = saved ? saved->rootLevel : FindFreshRunRoot(player, error);
@@ -13029,6 +13161,8 @@ json BeginRunResume(void* game, UnitAny* player, const Pending& entry,
     runResume = std::move(*entry.resumeSnapshot);
     runResume.active = true;
     runSetPieces = runResume.setPieces;
+    waypointDepth = runResume.waypointDepth;
+    waypointZone = std::move(runResume.waypoint);
     runRootLevel = rootLevel;
     runCleared[rootLevel] = runResume.rootCleared;
     runStarterSettled.store(rootLevel == 20 ? runResume.rootCleared : runResume.starterSettled,
@@ -13068,6 +13202,14 @@ json BeginRunResume(void* game, UnitAny* player, const Pending& entry,
         r.Stage(AbyssTelemetry::Resume, runCharacterClass, portal);
     });
     abyssEntryVoice.store(kAbyssVoicePending, std::memory_order_release);
+    if (waypointDepth) {
+        // Save & Exit on the death screen bypasses the town resurrection.
+        if ((runResume.waypointPending || !D2COMMON_GetUnitStat(player, STAT_HP, 0)) &&
+            !CharacterState::RestoreLivingOrStarterLife(game, player, runError))
+            return Failure(runError);
+        if (!ServerSpawns::MoveWaypointCorpses(game, player, runError))
+            return Failure(runError);
+    }
     ContinueRunResume(game, player);
     return {{"ok", true}, {"status", "resume_transition_requested"},
         {"destination_level", rootLevel}, {"root_level", rootLevel},
@@ -13428,6 +13570,9 @@ void SettleRunAfterArrival(void* game, UnitAny* player) {
             ObservationTelemetry::MatchesContext(runEpoch, game, player))
             ServerSpawns::TryCompleteClear(game, level);
         if (runResume.active) ContinueRunResume(game, player);
+        if (IsRunArenaLevel(level) && runCleared[level] && zoneSlots[level].waypointBoss &&
+            !runResume.active && !runChoicePlacementPending.load() && runError.empty())
+            EnsureWaypoint(game, player, level);
         return;
     }
     if (!runEncounters[20] && !runCleared[20]) {
@@ -13571,6 +13716,7 @@ int __fastcall ChatHook(void* game, UnitAny* player, BYTE* packet, int size) {
         return 0;
     }
     if (command == "run settle") {
+        if (ServerSpawns::SettleWaypointDeath(game, player)) return 0;
         SettleRunAfterArrival(game, player);
         return 0;
     }
@@ -14553,6 +14699,12 @@ int TakeZoneArena(RoguelikeProgression::OfferArenas& pool,
         random, preferCompact, usage, preset);
 }
 
+bool ThreeForwardExits(Pending::ZoneKind source, int nextDepth) {
+    // The single mandatory gate overrides even an event's usual three exits.
+    // Its clear and every recovery both plan three paths to the following depth.
+    return !WaypointMilestone(nextDepth) &&
+        (WaypointMilestone(nextDepth - 1) || RequiresThreeExits(source));
+}
 void RollForwardOffers(void* game, int level, unsigned choiceCount, bool threeExits,
     std::array<Pending::Zone, 3>& offers, unsigned& plannedCount) {
     const auto* table = Tables();
@@ -14583,6 +14735,8 @@ void RollForwardOffers(void* game, int level, unsigned choiceCount, bool threeEx
             [](bool reserved) { return reserved; })) return; // Existing exits remain usable.
     const unsigned progressed = NextOfferDepth();
     const int absoluteDepth = NextAbsoluteDepth();
+    const bool waypointBoss = WaypointMilestone(absoluteDepth);
+    const bool marketFloor = level == 20 || absoluteDepth % 10 == 5;
     std::array<std::uint16_t, 2> primaryClasses{};
     // A natural boss normally replaces the set. The optional Summit events
     // keep it in its rolled slot so all three forward paths stay available on entry.
@@ -14595,7 +14749,7 @@ void RollForwardOffers(void* game, int level, unsigned choiceCount, bool threeEx
     forgeOfferZone.depth = static_cast<int>(progressed);
     std::array<bool, RoguelikeProgression::forgeEffectCount> forgeExcluded{};
     std::string forgeEligibilityError;
-    const bool forgeHasTome = ForgeEligibleEffects(runPlayer, forgeExcluded,
+    const bool forgeHasTome = !waypointBoss && ForgeEligibleEffects(runPlayer, forgeExcluded,
         forgeEligibilityError);
     const bool forgeHasChoices = forgeHasTome &&
         std::any_of(forgeExcluded.begin(), forgeExcluded.end(),
@@ -14604,7 +14758,6 @@ void RollForwardOffers(void* game, int level, unsigned choiceCount, bool threeEx
         forgeHasChoices &&
         RoguelikeProgression::RollForgeOffer(progressed, forgeRandom);
     const bool firstForge = forgeOffered && progressed == RoguelikeProgression::firstForgeDepth;
-    const bool marketFloor = absoluteDepth % 5 == 0;
     // Reserve the first exit before rolling optional events. Keep the first
     // Altar alongside the Market on floor five, even on a boss roll.
     const unsigned firstFree = marketFloor ? 1u : 0u;
@@ -14620,7 +14773,7 @@ void RollForwardOffers(void* game, int level, unsigned choiceCount, bool threeEx
         RoguelikeProgression::EncounterSelection encounter{};
         int densityBaseline = 0;
         std::string encounterError;
-        if (!SelectVanillaEncounterPool(progressed, random, primaryClasses,
+        if (!waypointBoss && !SelectVanillaEncounterPool(progressed, random, primaryClasses,
                 index, encounter, densityBaseline, encounterError, acts)) {
             if (!plannedCount)
                 runError = "vanilla encounter progression rejected: " + encounterError;
@@ -14631,7 +14784,8 @@ void RollForwardOffers(void* game, int level, unsigned choiceCount, bool threeEx
         Pending::Zone zone{};
         std::string rollError;
         std::optional<Pending::ZoneKind> forced;
-        if ((level == 20 || marketFloor) && index == 0) forced = Pending::ZoneKind::Merchant;
+        if (waypointBoss) forced = Pending::ZoneKind::Boss;
+        else if (marketFloor && index == 0) forced = Pending::ZoneKind::Merchant;
         if (!RollChoiceZone(game, 0, progressed, encounter, densityBaseline,
                 random, zone, rollError, marketAllowed, forced,
                 themed ? acts : 0, &sourceAct)) {
@@ -14651,7 +14805,7 @@ void RollForwardOffers(void* game, int level, unsigned choiceCount, bool threeEx
                 target = TakeZoneArena(pool, zone, themed, sourceAct, random);
             }
         }
-        if (!target && ArenaUsageForZone(zone.kind) !=
+        if (!target && !forced && ArenaUsageForZone(zone.kind) !=
                 RoguelikeProgression::ArenaUsage::Combat) {
             if (!RollChoiceZone(game, 0, progressed, encounter, densityBaseline,
                     random, zone, rollError, marketAllowed, Pending::ZoneKind::Monster,
@@ -14667,6 +14821,7 @@ void RollForwardOffers(void* game, int level, unsigned choiceCount, bool threeEx
         }
         zone.level = target;
         zone.absoluteDepth = absoluteDepth;
+        zone.waypointBoss = waypointBoss;
         if (BossZone(zone.kind) && !threeExits && !firstForge && !marketFloor) {
             offers[0] = zone;
             plannedCount = 1;
@@ -14687,7 +14842,7 @@ void OfferChoices(void* game, int level, const RunLayout* supplied) {
     if (!runPlayer || !runPlayer->pPath) {
         runError = "choice layout has no current run player"; return;
     }
-    const bool threeExits = RequiresThreeExits(zoneSlots[level].kind);
+    const bool threeExits = ThreeForwardExits(zoneSlots[level].kind, NextAbsoluteDepth());
     const auto kind = zoneSlots[level].kind;
     const bool fixedExits = kind == Pending::ZoneKind::Forge ||
         kind == Pending::ZoneKind::Armory || kind == Pending::ZoneKind::Imbue ||
@@ -14862,7 +15017,7 @@ bool RerollOfferedChoice(void* game, UnitAny* player,
         RoguelikeLoot::RerollEffectForCode(itemText->szCode) != effect ||
         !OwnedUseItem(game, player, itemId, itemText->szCode) ||
         !object || !choice->zoneJob || !choice->triggerJob ||
-        UberOffer(*choice->zoneJob) ||
+        choice->zoneJob->waypointBoss || UberOffer(*choice->zoneJob) ||
         (ticket && !armed.uber.Matches(RoguelikeUber::TicketForCode(itemText->szCode),
             UberTicketTier(item), runActiveSerial)) ||
         choice->triggerSource < 0 || choice->triggerSource >= 255 ||
@@ -15349,6 +15504,20 @@ bool AllowKillLoot(void* game, UnitAny* defender, int level) {
     return false;
 }
 
+bool ProtectWaypointDeath(void* game, UnitAny* player) {
+    return waypointDepth && game && game == runGame.load() && player == runPlayer &&
+        player->dwMode != PLAYER_MODE_DEATH && player->dwMode != PLAYER_MODE_DEAD &&
+        CharacterState::GetDeathMode(player) == CharacterState::DeathMode::Softcore;
+}
+void PreserveWaypointStats(UnitAny* player, int xp, int bank) {
+    // Do not overwrite the live character with a route snapshot. Undo only
+    // native death penalties, leaving all corpse and hireling work native.
+    if (D2COMMON_GetBaseStatSigned(player, STAT_EXP, 0) != xp)
+        setNativeItemStat(player, STAT_EXP, xp, 0);
+    if (D2COMMON_GetBaseStatSigned(player, STAT_GOLDBANK, 0) != bank)
+        setNativeItemStat(player, STAT_GOLDBANK, bank, 0);
+    LoseCarriedGold(player);
+}
 void OnNaturalKill(void* game, UnitAny* defender) {
     // The engine can complete death and Escape between two client frames.
     // Latch only the owning player's actual post-kill mode, never damage.
@@ -16012,6 +16181,11 @@ void SettleRunFrame() {
         lastPortalSound.store(PlayRunSound(D2CLIENT_GetPlayerUnit(), sound) ? sound : -1);
     RequestDepthMagicPulse();
     HandleRunDeath();
+    if (waypointDepth && runDeathPending.load()) {
+        if (runDeathHandled.load() && IsGameReady() && PortalArea(D2CLIENT_GetPlayerUnit(), 1))
+            RequestServerSettlement();
+        return;
+    }
     SyncClientDepthSheet(IsGameReady() ? D2CLIENT_GetPlayerUnit() : nullptr,
         depthSnapshot.load(std::memory_order_acquire));
     FlushRemainingMonstersChat();
@@ -16042,6 +16216,11 @@ void SettleRunFrame() {
     const bool placementPending = runChoicePlacementPending.load(std::memory_order_acquire);
     const bool clearPending = runClearRetry.load(std::memory_order_acquire);
     if (!game || level < 13 || level > 254 || !PortalArea(player, level)) return;
+    if (zoneSlots[level].waypointBoss && runCleared[level] && !waypointObjectId &&
+        runError.empty() && CharacterState::GetDeathMode(player) == CharacterState::DeathMode::Softcore) {
+        RequestServerSettlement();
+        return;
+    }
     const bool starterPending = level == 20 &&
         !runStarterSettled.load(std::memory_order_acquire);
     if (!ServerMonsters::LateMonstersPending() &&
@@ -16122,6 +16301,14 @@ void RestoreRoguelikeZones(bool saveSnapshot) {
     if (saveSnapshot) AbyssTelemetry::Outcome(AbyssTelemetry::Exit);
     if (!saveSnapshot) {
         snapshotStatus["reason"] = "softcore_death_reset";
+    } else if (waypointDepth && runDeathPending.load()) {
+        snapshotStatus["reason"] = "waypoint_death";
+        // The kill callback can be the last observation before teardown.
+        // Save from the retained route only; the player can already be gone.
+        std::string error;
+        const bool saved = runDeathHandled.load() || SaveWaypointDeath(error);
+        snapshotStatus["saved"] = saved;
+        if (!saved) snapshotStatus["death_reset_error"] = error;
     } else if (runDeathPending.load()) {
         snapshotStatus["reason"] = "softcore_death_unresolved";
         snapshotStatus["death_reset_error"] = runError;
@@ -16207,6 +16394,9 @@ void RestoreRoguelikeZones(bool saveSnapshot) {
     runRouteNext.fill(-1);
     runRouteParent.fill(-1);
     runSetPieces.reset();
+    waypointDepth = 0;
+    waypointZone = nullptr;
+    ResetWaypointObject();
     runCleared.fill(false);
     runResume = {};
     {
@@ -16226,6 +16416,53 @@ void RestoreRoguelikeZones() {
         HandleRunDeath(true);
     autoEntrance.store(AutoEntrance::Waiting, std::memory_order_release);
     RestoreRoguelikeZones(true);
+}
+// The physical arena can have been recycled since activation. Rebuild only
+// the paid encounter, never the character or the old forward choices.
+bool ReturnToWaypoint(void* game, UnitAny* player) {
+    RunResumeState checkpoint;
+    checkpoint.waypoint = waypointZone;
+    if (!PrepareWaypointResume(checkpoint, runError)) return false;
+    const int failed = runStage.load();
+    auto& zone = checkpoint.zone;
+    if (!TargetAvailable(player, zone.level) || zoneSlots[zone.level].preset) {
+        const auto* table = Tables();
+        ArenaLayouts layouts{};
+        if (!table || !ReadArenaLayouts(*table, layouts)) {
+            runError = "waypoint terrain catalog unavailable"; return false;
+        }
+        std::minstd_rand random(GetTickCount());
+        auto pool = AvailableOfferArenas(player, random, *table, false, &layouts, {});
+        zone.level = TakeZoneArena(pool, zone, false, 0, random);
+        if (!zone.level) { runError = "no available waypoint arena"; return false; }
+    }
+    Pending transfer{};
+    transfer.expectedEpoch = runEpoch;
+    transfer.playerId = player->dwUnitId;
+    transfer.zoneJob = zone;
+    const auto configured = ConfigureZone(game, player, transfer);
+    if (!configured.value("ok", false)) {
+        runError = "waypoint configuration: " + configured.dump(); return false;
+    }
+    const int level = zone.level;
+    runArrivalLevel = level;
+    runCleared[level] = runPopulationReady[level] = true;
+    runWholePopulationReady[level].store(true);
+    runEncounters[level] = 2;
+    const auto warp = WarpToFreshLevel(game, player, level);
+    runArrivalLevel = 0;
+    if (!PortalArea(player, level)) {
+        runError = "waypoint transfer: " + warp.dump(); return false;
+    }
+    CommitRunTransfer(transfer, failed, level);
+    runStage.store(level);
+    runBossKillWitness.store(false);
+    runClearRetry.store(false);
+    runChoicePlacementPending.store(true);
+    if (UberArena(failed)) SetUberEvent(game, 0, 0);
+    monsterHealing.clear();
+    ResetWaypointObject();
+    return true;
 }
 // S14 leaves empty corpse units linked; the save writer skips them. Never
 // unlink a corpse list node without the game's full unit teardown.
@@ -16396,21 +16633,17 @@ UnitAny* ResolveDeathCorpse(const DeathBindings& bound, void* game, DWORD id) {
     }
     return corpse;
 }
-bool PlanDeathItems(const DeathBindings& bound, void* game, UnitAny* player,
-    DeathPlan& plan, std::string& error) {
-    if (!Readable(player, sizeof(UnitAny)) || !Readable(game, 0x1320) ||
-        !Readable(player->pPlayerData, 0xA0) ||
-        !Readable(player->pPlayerData->pClient, 0x1C4) ||
-        *reinterpret_cast<void**>(
-            reinterpret_cast<BYTE*>(player->pPlayerData->pClient) + 0x1A8) != game ||
-        !InspectOwnedDeathItems(player, player, plan, error)) {
-        if (error.empty()) error = "death player or client invalid";
+template<class Visit>
+bool VisitDeathCorpses(const DeathBindings& bound, void* game, UnitAny* player,
+    Visit visit, std::string& error) {
+    if (!Readable(player->pInventory, sizeof(Inventory)) || player->pInventory->pOwner != player) {
+        error = "corpse owner inventory unavailable";
         return false;
     }
     unsigned corpseCount = 0;
     for (void* node = bound.firstCorpse(player->pInventory), *next = nullptr;
          node; node = next) {
-        if (++corpseCount > 16 || !Readable(node, 0x10) || plan.seen.size() >= 4096) {
+        if (++corpseCount > 16 || !Readable(node, 0x10)) {
             error = "corpse list invalid";
             return false;
         }
@@ -16430,11 +16663,64 @@ bool PlanDeathItems(const DeathBindings& bound, void* game, UnitAny* player,
             error = "corpse game link invalid";
             return false;
         }
-        if (!InspectOwnedDeathItems(corpse, player, plan, error)) return false;
+        if (!Readable(corpse->pInventory, sizeof(Inventory)) || corpse->pInventory->pOwner != corpse) {
+            error = "corpse inventory unavailable";
+            return false;
+        }
+        if (!visit(corpse)) return false;
         next = bound.nextCorpse(node);
         if (next == node) { error = "cyclic corpse list"; return false; }
     }
     return true;
+}
+bool PlanDeathItems(const DeathBindings& bound, void* game, UnitAny* player,
+    DeathPlan& plan, std::string& error) {
+    if (!Readable(player, sizeof(UnitAny)) || !Readable(game, 0x1320) ||
+        !Readable(player->pPlayerData, 0xA0) ||
+        !Readable(player->pPlayerData->pClient, 0x1C4) ||
+        *reinterpret_cast<void**>(
+            reinterpret_cast<BYTE*>(player->pPlayerData->pClient) + 0x1A8) != game ||
+        !InspectOwnedDeathItems(player, player, plan, error)) {
+        if (error.empty()) error = "death player or client invalid";
+        return false;
+    }
+    return VisitDeathCorpses(bound, game, player, [&](UnitAny* corpse) {
+        return InspectOwnedDeathItems(corpse, player, plan, error);
+    }, error);
+}
+bool HasWaypointCorpse(UnitAny* player) {
+    DeathBindings bound;
+    std::string error;
+    if (!BindDeathItems(bound, error)) return false;
+    bool found = false;
+    return VisitDeathCorpses(bound, runGame.load(), player, [&](UnitAny* corpse) {
+        if (corpse->pInventory->pFirstItem) found = true;
+        return true;
+    }, error) && found;
+}
+bool MoveWaypointCorpses(void* game, UnitAny* player, std::string& error) {
+    DeathBindings bound;
+    if (!BindDeathItems(bound, error)) return false;
+    using MovePath = int (__stdcall*)(void*, UnitAny*, Room1*, int, int);
+    auto move = reinterpret_cast<MovePath>(GetProcAddress(GetModuleHandleA("D2Common.dll"),
+        MAKEINTRESOURCEA(10533)));
+    Room1* room = D2COMMON_GetRoomFromUnit(player);
+    if (!move || !room || !Readable(player->pPath, sizeof(Path))) {
+        error = "waypoint corpse destination unavailable";
+        return false;
+    }
+    // Resolve every linked body in this game, including one left behind by
+    // an earlier death. Empty PD2 nodes have no equipment to recover.
+    return VisitDeathCorpses(bound, game, player, [&](UnitAny* corpse) {
+        if (!corpse->pInventory->pFirstItem) return true;
+        if (!corpse->pPath || !move(corpse->pPath, corpse, room,
+                player->pPath->xPos, player->pPath->yPos) ||
+            D2COMMON_GetRoomFromUnit(corpse) != room) {
+            error = "waypoint corpse relocation failed";
+            return false;
+        }
+        return true;
+    }, error);
 }
 bool WipeDeathItems(const DeathBindings& bound, void* game, UnitAny* player,
     const DeathPlan& plan, std::string& error) {
@@ -16569,7 +16855,7 @@ bool CreateDeathStarterKit(const DeathBindings& bound, void* game,
 // A missed death can be saved by the engine before the client runs again.
 // A matching route alone is never evidence: require a linked, validated
 // player corpse with equipment, not PD2's lingering empty corpse nodes.
-bool RecoverSavedCorpse(void* game, UnitAny* player, bool& recovered, std::string& error) {
+bool RecoverSavedCorpse(void* game, UnitAny* player, bool waypoint, bool& recovered, std::string& error) {
     recovered = false;
     DeathBindings bound;
     if (!BindDeathItems(bound, error)) return false;
@@ -16587,6 +16873,10 @@ bool RecoverSavedCorpse(void* game, UnitAny* player, bool& recovered, std::strin
         error = "corpse owner is not confirmed Softcore";
         return false;
     }
+    if (waypoint) {
+        recovered = true;
+        return true;
+    }
     if (!StarterKitReady(player, error) ||
         !WipeDeathItems(bound, game, player, plan, error) ||
         !CharacterState::ResetToLevelOne(game, player, error) ||
@@ -16594,6 +16884,38 @@ bool RecoverSavedCorpse(void* game, UnitAny* player, bool& recovered, std::strin
         !CreateDeathStarterKit(bound, game, player, error) ||
         !DeleteRunSnapshot(player, error)) return false;
     recovered = true;
+    return true;
+}
+bool SettleWaypointDeath(void* game, UnitAny* player) {
+    if (!waypointDepth || !runDeathPending.load()) return false;
+    if (!runDeathHandled.load() || game != runGame.load() || player != runPlayer ||
+        !PortalArea(player, 1) || player->dwMode == PLAYER_MODE_DEATH ||
+        player->dwMode == PLAYER_MODE_DEAD ||
+        !ObservationTelemetry::MatchesContext(runEpoch, game, player)) return true;
+    const int failed = runStage.load();
+    std::string error;
+    // Escape already transferred the player to town. The ordinary forward
+    // transfer requires the player to still be standing in the source area.
+    if (!runError.empty()) return true;
+    if (!RemoveRunOwnedObjects(game, player, failed).value("ok", false)) {
+        runError = "waypoint could not retire failed room objects";
+        return true;
+    }
+    if ((mapPlayerAppliedArea && (mapMonsterGame != game || mapPlayerAppliedArea != failed)) ||
+        !RetireDeadDepthMagic(game, player, error)) {
+        runError = "waypoint retirement: " + (error.empty() ? "prior area changed" : error);
+        return true;
+    }
+    mapPlayerAppliedArea = 0;
+    if (!ReturnToWaypoint(game, player)) return true;
+    if (!MoveWaypointCorpses(game, player, error)) {
+        runError = error;
+        return true;
+    }
+    if (failed != runStage.load()) RetireEncounter(game, player, failed);
+    runDeathHandled.store(false);
+    runDeathPending.store(false);
+    runCheckpointDue.store(true);
     return true;
 }
 void HandleRunDeath(bool exiting) {
@@ -16630,6 +16952,18 @@ void HandleRunDeath(bool exiting) {
     // creation so the game does not transfer the new starter gear to it.
     runDeathPending.store(true);
     if (dying && !exiting) return;
+    if (waypointDepth) {
+        // Native death owns the body and hireling. Never run the destructive
+        // reset or spawn a second starter kit, even if persistence fails.
+        std::string error;
+        LoseCarriedGold(player);
+        if (!SaveWaypointDeath(error)) {
+            runError = "waypoint death save: " + error;
+            return;
+        }
+        runDeathHandled.store(true);
+        return;
+    }
     DeathBindings bound;
     DeathPlan plan;
     std::string error;

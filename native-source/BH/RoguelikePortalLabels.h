@@ -30,6 +30,7 @@ struct Request {
     const wchar_t* forgeOutcome = nullptr;
     int bossClassId = -1;
     bool uber = false;
+    bool waypoint = false;
     bool twin = false;
     const wchar_t* company = nullptr;
     const wchar_t* reinforcement = nullptr;
@@ -335,6 +336,9 @@ inline bool Format(const Request& request, wchar_t* output,
     if (!monsterColor) return fail();
 
     // The client renders newline-separated object-label lines bottom-to-top.
+    if (request.kind == Kind::Boss && request.waypoint &&
+        (!AppendColoredLabel(output, capacity, length, L'3', L"Waypoint") ||
+         !AppendChar(output, capacity, length, L'\n'))) return fail();
     if (request.kind == Kind::Monster) {
         if ((request.statCount && !request.stats) || request.statCount > 48 ||
             !AppendText(output, capacity, length, L"Reward: ") ||
