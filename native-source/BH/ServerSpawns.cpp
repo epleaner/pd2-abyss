@@ -74,6 +74,7 @@ namespace ServerSpawns {
     void TryCompleteClear(void* game, int level, UnitAny* starter = nullptr);
     void RestoreRoguelikeZones(bool saveSnapshot);
     void HandleRunDeath(bool exiting = false);
+    bool RecoverSavedCorpse(void* game, UnitAny* player, bool& recovered, std::string& error);
     bool IsRunHostile(UnitAny* defender);
     bool SelectVanillaEncounterPool(unsigned depth, std::minstd_rand& random,
         const std::array<std::uint16_t, 2>& excludedPrimaries,
@@ -380,6 +381,7 @@ int mapMonsterSampleAfter = 0;
 std::atomic<void*> runGame{nullptr};
 std::atomic<bool> runDeathHandled{false};
 std::atomic<bool> runDeathPending{false};
+std::atomic<bool> runCheckpointDue{false};
 UnitAny* runPlayer = nullptr; // Server-thread only; cleared before game teardown.
 std::string runEpoch;
 std::string runCharacterName; // Owned while the player record is valid; used during teardown.
@@ -11387,6 +11389,7 @@ int __fastcall ClickHook(void* game, UnitAny* player, BYTE* packet, int size) {
                                 runWholePopulationReady[destination].load(std::memory_order_acquire);
                             CompleteArenaEncounter(game, player, destination);
                         }
+                        runCheckpointDue.store(true, std::memory_order_release);
                         result = 0;
                         population["status"] = "transition_requested";
                     }
@@ -12614,7 +12617,9 @@ bool LoadRunSnapshot(UnitAny* player, std::shared_ptr<RunResumeState>& saved,
     saved = std::move(parsed);
     return true;
 }
-bool SaveRunSnapshot(void* game, UnitAny* player, std::string& error) {
+// Only the server pulse uses the cache. Clean exit always writes through.
+std::string liveCheckpointBytes;
+bool SaveRunSnapshot(void* game, UnitAny* player, std::string& error, bool liveSave = false) {
     if (runResume.active) return true; // Preserve the prior complete route during reconstruction.
     if (!game || runGame.load(std::memory_order_acquire) != game ||
         player != runPlayer || runEpoch.empty()) return true;
@@ -12729,7 +12734,8 @@ bool SaveRunSnapshot(void* game, UnitAny* player, std::string& error) {
     for (const auto& job : live) {
         if (job) offers.push_back(ZoneSnapshot(*job->zoneJob, false, {}, {}, 0));
     }
-    const std::string bytes = snapshot.dump();
+    std::string bytes = snapshot.dump();
+    if (liveSave && bytes == liveCheckpointBytes) return true;
     const std::string temporary = path + ".tmp";
     if (temporary.size() >= MAX_PATH) {
         error = "route snapshot temporary path is too long";
@@ -12752,8 +12758,26 @@ bool SaveRunSnapshot(void* game, UnitAny* player, std::string& error) {
         error = "atomic route snapshot replacement failed";
         return false;
     }
+    if (liveSave) liveCheckpointBytes = std::move(bytes);
     error.clear();
     return true;
+}
+void CheckpointLivingRun(void* game, UnitAny* player) {
+    const int level = runStage.load(std::memory_order_acquire);
+    if (!game || game != runGame.load() || !player || player != runPlayer ||
+        level < 13 || level > 254 || runResume.active || runArrivalLevel ||
+        runDeathPending.load() || runDeathHandled.load() ||
+        player->dwMode == PLAYER_MODE_DEATH || player->dwMode == PLAYER_MODE_DEAD ||
+        !PortalArea(player, level) || !runPopulationReady[level] ||
+        !runEncounters[level] || runEncounters[level] == kEncounterBuilding ||
+        runChoicePlacementPending.load() || !runError.empty()) return;
+    static ULONGLONG nextCheck = 0;
+    const auto now = GetTickCount64();
+    if (!runCheckpointDue.exchange(false) && now < nextCheck) return;
+    nextCheck = now + 2000;
+    std::string error;
+    if (!SaveRunSnapshot(game, player, error, true))
+        OutputDebugStringA(("Roguelike live checkpoint failed: " + error + "\n").c_str());
 }
 int FindFreshRunRoot(UnitAny* player, std::string& error) {
     TargetStatus tower{};
@@ -12837,6 +12861,13 @@ json StartTownRun(void* game, UnitAny* player, bool automatic = false) {
     std::shared_ptr<RunResumeState> saved;
     if (!LoadRunSnapshot(player, saved, error))
         return Failure("saved route snapshot unavailable: " + error);
+    if (saved) {
+        bool recovered = false;
+        if (!ServerSpawns::RecoverSavedCorpse(game, player, recovered, error))
+            return Failure("saved death recovery failed: " + error);
+        if (recovered) saved.reset();
+    }
+    liveCheckpointBytes.clear();
     const int rootLevel = saved ? saved->rootLevel : FindFreshRunRoot(player, error);
     if (!rootLevel)
         return Failure("fresh run destination unavailable: " + error);
@@ -12988,11 +13019,10 @@ void ContinueRunResume(void* game, UnitAny* player) {
         if (runChoicePlacementPending.load(std::memory_order_acquire)) return;
     }
     if (!runError.empty()) return;
-    if (!DeleteFileA(runResume.snapshotPath.c_str()) && GetLastError() != ERROR_FILE_NOT_FOUND) {
-        runError = "rebuilt route but could not remove the consumed snapshot";
-        OutputDebugStringA("Roguelike resume snapshot cleanup failed\n");
-    }
+    // A successful reconstruction isn't a save. Keep the last good file
+    // until an atomic replacement or a verified death retires it.
     runResume = {};
+    runCheckpointDue.store(true, std::memory_order_release);
 }
 void ReportStart(void* game, UnitAny* player, const json& result) {
     std::string text = !result.value("ok", false) ?
@@ -13467,6 +13497,7 @@ int __fastcall ChatHook(void* game, UnitAny* player, BYTE* packet, int size) {
     }
     if (command == "run depth") {
         std::string error;
+        CheckpointLivingRun(game, player);
         if (!RefreshDepthMagic(game, player, error) && !error.empty()) {
             runError = "native depth modifier: " + error;
             OutputDebugStringA(("Roguelike " + runError + "\n").c_str());
@@ -15233,6 +15264,15 @@ bool AllowKillLoot(void* game, UnitAny* defender, int level) {
 }
 
 void OnNaturalKill(void* game, UnitAny* defender) {
+    // The engine can complete death and Escape between two client frames.
+    // Latch only the owning player's actual post-kill mode, never damage.
+    if (game && game == runGame.load() && defender && defender == runPlayer &&
+        defender->dwType == UNIT_PLAYER &&
+        (defender->dwMode == PLAYER_MODE_DEATH || defender->dwMode == PLAYER_MODE_DEAD)) {
+        if (CharacterState::GetDeathMode(defender) == CharacterState::DeathMode::Softcore)
+            runDeathPending.store(true, std::memory_order_release);
+        return;
+    }
     if (runGame.load(std::memory_order_acquire) != game || !game || !runPlayer ||
         !defender || defender->dwType != UNIT_MONSTER ||
         !Readable(defender->pPath, sizeof(Path)) ||
@@ -15651,7 +15691,10 @@ void RequestDepthMagicPulse() {
     const auto now = GetTickCount64();
     if (now < nextAttempt) return;
     nextAttempt = now + 200;
-    if (!depthMagicActive.load(std::memory_order_acquire) &&
+    static ULONGLONG nextCheckpoint = 0;
+    const bool checkpoint = runCheckpointDue.load() || now >= nextCheckpoint;
+    if (checkpoint) nextCheckpoint = now + 2000;
+    if (!checkpoint && !depthMagicActive.load(std::memory_order_acquire) &&
         ServerSpawns::TooltipRunDepth()) {
         UnitAny* player = D2CLIENT_GetPlayerUnit();
         if (!Readable(player, sizeof(UnitAny)) ||
@@ -16437,14 +16480,57 @@ bool CreateDeathStarterKit(const DeathBindings& bound, void* game,
     }
     return true;
 }
+// A missed death can be saved by the engine before the client runs again.
+// A matching route alone is never evidence: require a linked, validated
+// player corpse with equipment, not PD2's lingering empty corpse nodes.
+bool RecoverSavedCorpse(void* game, UnitAny* player, bool& recovered, std::string& error) {
+    recovered = false;
+    DeathBindings bound;
+    if (!BindDeathItems(bound, error)) return false;
+    if (!Readable(player->pInventory, sizeof(Inventory)) ||
+        player->pInventory->pOwner != player) {
+        error = "town inventory is not ready";
+        return false;
+    }
+    if (!bound.firstCorpse(player->pInventory)) return true;
+    DeathPlan plan;
+    if (!PlanDeathItems(bound, game, player, plan, error)) return false;
+    if (std::none_of(plan.items.begin(), plan.items.end(),
+            [player](const DeathItem& entry) { return entry.owner != player; })) return true;
+    if (CharacterState::GetDeathMode(player) != CharacterState::DeathMode::Softcore) {
+        error = "corpse owner is not confirmed Softcore";
+        return false;
+    }
+    if (!StarterKitReady(player, error) ||
+        !WipeDeathItems(bound, game, player, plan, error) ||
+        !CharacterState::ResetToLevelOne(game, player, error) ||
+        !CharacterState::RestoreLevelOneLife(game, player, error) ||
+        !CreateDeathStarterKit(bound, game, player, error) ||
+        !DeleteRunSnapshot(player, error)) return false;
+    recovered = true;
+    return true;
+}
 void HandleRunDeath(bool exiting) {
     void* game = runGame.load(std::memory_order_acquire);
     UnitAny* player = runPlayer;
     if (!game || !Readable(player, sizeof(UnitAny))) return;
     const bool dying = player->dwMode == PLAYER_MODE_DEATH;
     const bool dead = player->dwMode == PLAYER_MODE_DEAD;
-    const bool returned = !dying && !dead && runDeathPending.load() && PortalArea(player, 1);
+    const bool returned = !dying && !dead && PortalArea(player, 1);
     if (!dying && !dead && !returned) return;
+    if (returned && !runDeathPending.load()) {
+        // Escape can beat both frame observations. Only accept an owned
+        // corpse from a committed run, never town presence or zero HP alone.
+        if (runStage.load() < 13 || runArrivalLevel || runResume.active ||
+            !ObservationTelemetry::MatchesContext(runEpoch, game, player)) return;
+        DeathBindings bound;
+        DeathPlan plan;
+        std::string error;
+        if (!BindDeathItems(bound, error) ||
+            !PlanDeathItems(bound, game, player, plan, error) ||
+            std::none_of(plan.items.begin(), plan.items.end(),
+                [player](const DeathItem& item) { return item.owner != player; })) return;
+    }
     depthSnapshot.store({}, std::memory_order_release);
     if (runDeathHandled.load(std::memory_order_acquire)) return;
     AbyssTelemetry::Outcome(AbyssTelemetry::Death);

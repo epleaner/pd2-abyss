@@ -25,7 +25,7 @@ constexpr bool NativeRuneCode(const char* code) noexcept {
 }
 
 constexpr bool DropsEarlyManaPotion(int runDepth, std::uint32_t roll) noexcept {
-    return runDepth >= 1 && runDepth <= 20 && roll < (runDepth <= 10 ? 3000u : 1500u);
+    return runDepth >= 1 && runDepth <= 20 && roll < (runDepth <= 10 ? 2000u : 1000u);
 }
 constexpr const char* ManaPotionCode(int depth) noexcept {
     return depth <= 10 ? "mp1 " : depth <= 20 ? "mp2 " :

@@ -384,15 +384,16 @@ void __fastcall KillHook(void* game, UnitAny* defender, UnitAny* attacker, int p
         game == reinterpret_cast<void*>(serverGame.load(std::memory_order_relaxed)) &&
         defender && Tracked(Identify(defender)) && Covered();
     auto listener = runListener.load(std::memory_order_acquire);
-    DWORD beforeRun = listener && defender && defender->dwType == UNIT_MONSTER ?
-        defender->dwMode : 0;
+    DWORD beforeRun = listener && defender ? defender->dwMode : 0;
     Key target = record ? Identify(defender) : Missing();
     Key source = record ? Identify(attacker) : Missing();
     DWORD before = record ? defender->dwMode : 0;
     originalKill(game, defender, attacker, petKill);
-    if (listener && defender && defender->dwType == UNIT_MONSTER &&
-        beforeRun != defender->dwMode &&
-        (defender->dwMode == NPC_MODE_DEATH || defender->dwMode == NPC_MODE_DEAD))
+    if (listener && defender && beforeRun != defender->dwMode &&
+        ((defender->dwType == UNIT_MONSTER &&
+          (defender->dwMode == NPC_MODE_DEATH || defender->dwMode == NPC_MODE_DEAD)) ||
+         (defender->dwType == UNIT_PLAYER &&
+          (defender->dwMode == PLAYER_MODE_DEATH || defender->dwMode == PLAYER_MODE_DEAD))))
         listener(game, defender);
     if (!record) return;
     DWORD after = defender->dwMode;
