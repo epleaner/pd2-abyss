@@ -8424,6 +8424,7 @@ bool FormatChoiceName(wchar_t (&text)[2048], const wchar_t* monsterName,
             request.reinforcement = plan.reinforcement ? plan.reinforcement->name : nullptr;
         }
         request.mapTiles = AuthoredMapTiles(table, target);
+        request.depth = zone.absoluteDepth;
         request.quality = zone.affixes.quality;
         request.monsterPrefix = hasPrefix ? prefixName : nullptr;
         request.monsterSuffix = hasSuffix ? suffixName : nullptr;

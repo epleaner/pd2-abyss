@@ -1,6 +1,8 @@
 #pragma once
 
 #include "RoguelikeAffixes.h"
+#include "RoguelikeProgression.h"
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cwchar>
@@ -18,6 +20,7 @@ struct Request {
     const wchar_t* monsterPrefix = nullptr;
     const wchar_t* monsterSuffix = nullptr;
     int density = 0;
+    int depth = 1;
     std::uint64_t mapTiles = 0;
     const RoguelikeAffixes::NativeStat* stats = nullptr;
     unsigned statCount = 0;
@@ -255,22 +258,25 @@ inline const wchar_t* MapSize(std::uint64_t tiles) {
     return L"Large";
 }
 
-inline const wchar_t* Density(int density) {
-    if (IsSparseDensity(density)) return L"Sparse";
-    if (density < 1200) return L"Normal";
-    if (density < 2000) return L"Dense";
-    return L"Swarming";
-}
-
 inline bool AppendMonsterArea(wchar_t* output, std::size_t capacity,
     std::size_t& length, const Request& request) {
     if (request.mapTiles &&
         (!AppendText(output, capacity, length, MapSize(request.mapTiles)) ||
          !AppendChar(output, capacity, length, L' '))) return false;
-    if ((IsSparseDensity(request.density) || request.density >= 1200) &&
-        (!AppendText(output, capacity, length, Density(request.density)) ||
-         !AppendChar(output, capacity, length, L' '))) return false;
-    return AppendText(output, capacity, length, L"Area");
+    if (!AppendText(output, capacity, length, L"Area")) return false;
+    if (!request.mapTiles || request.density <= 0) return true;
+
+    // Live censuses gave a median observed/estimated ratio near 1 with
+    // this scaling. Walkable space and pack rolls are unknown before entry.
+    const auto estimate = std::llround(std::sqrt(
+        static_cast<double>(request.mapTiles) * request.density / 1000.0));
+    const auto minimum = RoguelikeProgression::MinimumPackAtDepth(request.depth);
+    const int written = std::swprintf(output + length, capacity - length,
+        L" (~%lld enemies)", (std::max<long long>)(minimum, estimate));
+    if (written < 0 || static_cast<std::size_t>(written) >= capacity - length)
+        return false;
+    length += static_cast<std::size_t>(written);
+    return true;
 }
 
 // S14 Patch #2: Canight spawns Madness and Hysteria, both with Immune Passive.
