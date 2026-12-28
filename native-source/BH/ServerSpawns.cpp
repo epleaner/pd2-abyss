@@ -353,14 +353,14 @@ int mapPlayerAppliedArea = 0;
 int mapPlayerBeforeMagicFind = 0, mapPlayerAfterMagicFind = 0;
 static_assert(RoguelikeProgression::forgeEffectCount == RoguelikeDepthMagic::kEffects.size());
 using RoguelikeDepthMagic::DepthCoefficients;
-using RoguelikeDepthMagic::DepthValues;
+using RoguelikeDepthMagic::RunBonuses;
 struct DepthMagicState {
     void* game = nullptr;
     DWORD playerId = 0;
     StatList* list = nullptr;
     int area = 0;
     std::uint64_t runSerial = 0;
-    DepthValues bonus{};
+    RunBonuses bonus{};
 };
 DepthMagicState depthMagic; // Mutated only by the verified server callbacks.
 RoguelikeDepthMagic::DepthSession depthSession;
@@ -4434,21 +4434,21 @@ bool DropMonsterLoot(void* game, UnitAny* player, UnitAny* monster,
     }
     const DWORD seed = GetTickCount() ^ (monster->dwUnitId * 2654435761u);
     std::minstd_rand random(seed ? seed : 1);
-    if (!RollFocusedReward(focus, player, random, rewardBonusBP, runDepth,
-            designatedBoss ? 0 : zone.lootScaleBP)) return true;
-    if (runDepth >= 1 && runDepth <= 10 && !RoguelikeLoot::SparseFocus(focus)) {
+    if (runDepth >= 1 && runDepth <= 20) {
         std::minstd_rand potionRandom((seed ^ 0x85ebca6bu) | 1u);
         const auto roll = std::uniform_int_distribution<unsigned>(
             0, RoguelikeLoot::kBasisPoints - 1)(potionRandom);
         if (RoguelikeLoot::DropsEarlyManaPotion(runDepth, roll)) {
             const json potion = DropRunMisc(game, player, monster, itemLevel,
-                static_cast<DWORD>(potionRandom()), "mp1 ");
+                static_cast<DWORD>(potionRandom()), RoguelikeLoot::ManaPotionCode(runDepth));
             if (!potion.value("ok", false)) {
                 ReportRunDropFailure(game, player, potion);
                 if (!runError.empty()) return false;
             }
         }
     }
+    if (!RollFocusedReward(focus, player, random, rewardBonusBP, runDepth,
+            designatedBoss ? 0 : zone.lootScaleBP)) return true;
     const auto primaryCount = static_cast<std::uint8_t>(
         RoguelikeLoot::MonsterDropCountAtDepth(runDepth,
             static_cast<std::uint32_t>(random()) %
@@ -6438,12 +6438,17 @@ bool OwnedDepthCoefficients(UnitAny* player, DepthCoefficients& coefficients,
     // a reliable cardinality for this traversal during inventory changes.
     return true;
 }
-bool SetDepthDeltas(StatList* state, const DepthValues& previous,
-    const DepthValues& target, std::string& error) {
+bool SetDepthDeltas(StatList* state, const RunBonuses& previous,
+    const RunBonuses& target, std::string& error) {
     struct Change { unsigned stat; int original; int next; };
-    std::array<Change, RoguelikeDepthMagic::kEffects.size() * 4> changes;
+    std::array<Change, RoguelikeDepthMagic::kSheetStats.size()> changes;
     size_t count = 0;
-    for (size_t i = 0; i < target.size(); ++i) {
+    if (target.back() != previous.back()) {
+        constexpr unsigned stat = RoguelikeDepthMagic::kManaRecoveryBonus;
+        const int original = D2COMMON_GetStatValueFromStatList(state, stat, 0);
+        changes[count++] = {stat, original, original + target.back() - previous.back()};
+    }
+    for (size_t i = 0; i < RoguelikeDepthMagic::kEffects.size(); ++i) {
         if (previous[i] == target[i]) continue;
         const auto& effect = RoguelikeDepthMagic::kEffects[i];
         const std::array<unsigned, 4> stats = {
@@ -6510,7 +6515,7 @@ bool ValidateDepthOwner(void* game, UnitAny* player, std::string& error) {
 }
 bool ApplyZonePlayer(void* game, UnitAny* player, int area, std::string& error);
 bool ApplyDepthState(void* game, UnitAny* player, int area,
-    const DepthValues& target, std::string& error) {
+    const RunBonuses& target, std::string& error) {
     StatList* state = D2COMMON_GetStateStatList(player, 0xc6);
     // If native cleanup discarded the entire list, first rebuild the zone
     // (including its penalty), then add the full bonus, not the old delta.
@@ -6528,7 +6533,7 @@ bool ApplyDepthState(void* game, UnitAny* player, int area,
         return false;
     }
     if (depthMagic.area && depthMagic.bonus == target) return true;
-    if (!depthMagic.area && target == DepthValues{}) return true;
+    if (!depthMagic.area && target == RunBonuses{}) return true;
     const BYTE* module = reinterpret_cast<const BYTE*>(
         GetModuleHandleA("ProjectDiablo.dll"));
     if (!ZoneResistanceStateApiReady(module)) {
@@ -6555,7 +6560,7 @@ bool ApplyDepthState(void* game, UnitAny* player, int area,
         reinterpret_cast<Refresh>(const_cast<BYTE*>(module + 0x30bd90))(player);
     }
     depthMagic = {game, player->dwUnitId, state, area, runActiveSerial, target};
-    depthMagicActive.store(target != DepthValues{}, std::memory_order_release);
+    depthMagicActive.store(target != RunBonuses{}, std::memory_order_release);
     return true;
 }
 bool RetireDeadDepthMagic(void* game, UnitAny* player, std::string& error) {
@@ -14489,9 +14494,12 @@ void RollForwardOffers(void* game, int level, unsigned choiceCount, bool threeEx
         forgeHasChoices &&
         RoguelikeProgression::RollForgeOffer(progressed, forgeRandom);
     const bool firstForge = forgeOffered && progressed == RoguelikeProgression::firstForgeDepth;
-    // Place the milestone first so a later obstructed tile cannot hide it.
-    const unsigned forgeIndex = forgeOffered && !firstForge ?
-        std::uniform_int_distribution<unsigned>(0, choiceCount - 1)(forgeRandom) : 0;
+    const bool marketFloor = absoluteDepth % 5 == 0;
+    // Reserve the first exit before rolling optional events. Keep the first
+    // Altar alongside the Market on floor five, even on a boss roll.
+    const unsigned firstFree = marketFloor ? 1u : 0u;
+    const unsigned forgeIndex = forgeOffered && !firstForge && firstFree < choiceCount ?
+        std::uniform_int_distribution<unsigned>(firstFree, choiceCount - 1)(forgeRandom) : firstFree;
     for (unsigned index = 0; index < choiceCount; ++index) {
         const unsigned availableActs = pool.AvailableActs();
         if (!availableActs) {
@@ -14513,7 +14521,7 @@ void RollForwardOffers(void* game, int level, unsigned choiceCount, bool threeEx
         Pending::Zone zone{};
         std::string rollError;
         std::optional<Pending::ZoneKind> forced;
-        if (level == 20 && index == 0) forced = Pending::ZoneKind::Merchant;
+        if ((level == 20 || marketFloor) && index == 0) forced = Pending::ZoneKind::Merchant;
         if (!RollChoiceZone(game, 0, progressed, encounter, densityBaseline,
                 random, zone, rollError, marketAllowed, forced,
                 themed ? acts : 0, &sourceAct)) {
@@ -14526,6 +14534,13 @@ void RollForwardOffers(void* game, int level, unsigned choiceCount, bool threeEx
             if (target) zone = forgeOfferZone;
         }
         if (!target) target = TakeZoneArena(pool, zone, themed, sourceAct, random);
+        if (!target && forced && zone.kind == Pending::ZoneKind::Merchant) {
+            // A reused town layout may be bound to a different act.
+            for (int other = 1; other < 5 && !target; ++other) {
+                zone.marketAct = zone.marketAct % 5 + 1;
+                target = TakeZoneArena(pool, zone, themed, sourceAct, random);
+            }
+        }
         if (!target && ArenaUsageForZone(zone.kind) !=
                 RoguelikeProgression::ArenaUsage::Combat) {
             if (!RollChoiceZone(game, 0, progressed, encounter, densityBaseline,
@@ -14542,7 +14557,7 @@ void RollForwardOffers(void* game, int level, unsigned choiceCount, bool threeEx
         }
         zone.level = target;
         zone.absoluteDepth = absoluteDepth;
-        if (BossZone(zone.kind) && !threeExits && !firstForge) {
+        if (BossZone(zone.kind) && !threeExits && !firstForge && !marketFloor) {
             offers[0] = zone;
             plannedCount = 1;
             break;
@@ -15480,6 +15495,12 @@ void TryCompleteClear(void* game, int level, UnitAny* starter) {
     if (!degraded) AbyssTelemetry::Outcome(AbyssTelemetry::Clear);
     runBossKillWitness.store(false, std::memory_order_release);
     runClearRetry.store(false, std::memory_order_release);
+    if (!degraded && (pack || BossZone(zoneSlots[level].kind))) {
+        const int depth = level == 20 ? 1 : zoneSlots[level].absoluteDepth;
+        const json potion = DropRunMisc(game, runPlayer, nullptr, (std::clamp)(depth, 1, 99),
+            GetTickCount(), RoguelikeLoot::ManaPotionCode(depth));
+        if (!potion.value("ok", false)) ReportRunDropFailure(game, runPlayer, potion);
+    }
     // A resumed unfinished fight still earns the first certified clear, never replayed kills.
     if (!degraded && level != 20) RollUberClearSources(game, runPlayer, zoneSlots[level]);
     if (!runError.empty()) return;

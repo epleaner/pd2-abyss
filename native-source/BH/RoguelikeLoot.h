@@ -25,8 +25,11 @@ constexpr bool NativeRuneCode(const char* code) noexcept {
 }
 
 constexpr bool DropsEarlyManaPotion(int runDepth, std::uint32_t roll) noexcept {
-    return runDepth >= 1 && runDepth <= 10 &&
-        roll < static_cast<unsigned>(11 - runDepth) * 250u;
+    return runDepth >= 1 && runDepth <= 20 && roll < (runDepth <= 10 ? 3000u : 1500u);
+}
+constexpr const char* ManaPotionCode(int depth) noexcept {
+    return depth <= 10 ? "mp1 " : depth <= 20 ? "mp2 " :
+        depth <= 30 ? "mp3 " : depth <= 40 ? "mp4 " : "mp5 ";
 }
 constexpr std::uint32_t kDropFlagNeverEthereal = 0x02;
 constexpr std::uint32_t kDropFlagNoSockets = 0x08;

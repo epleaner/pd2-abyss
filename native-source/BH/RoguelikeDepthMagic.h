@@ -238,6 +238,9 @@ constexpr unsigned GearBonus(unsigned depth) {
     return depth <= 99 ? depth : 0;
 }
 using DepthValues = std::array<int, kEffects.size()>;
+// Passive run bonuses belong to the same temporary list, not to the Tome.
+inline constexpr unsigned kManaRecoveryBonus = 27;
+using RunBonuses = std::array<int, kEffects.size() + 1>;
 struct DepthCoefficients {
     DepthValues inscriptions{};
     DepthValues gear{};
@@ -265,7 +268,7 @@ public:
 // can carry any subset, so the client only adds the missing differences.
 inline constexpr auto kSheetStats = [] {
     constexpr auto count = [] {
-        std::size_t size = kEffects.size();
+        std::size_t size = kEffects.size() + 1;
         for (const auto& effect : kEffects)
             for (unsigned stat : effect.extraStats) if (stat) ++size;
         return size;
@@ -276,6 +279,7 @@ inline constexpr auto kSheetStats = [] {
         stats[i++] = effect.statId;
         for (unsigned stat : effect.extraStats) if (stat) stats[i++] = stat;
     }
+    stats[i] = kManaRecoveryBonus;
     return stats;
 }();
 using SheetValues = std::array<int, kSheetStats.size()>;
@@ -286,9 +290,10 @@ struct DepthSnapshot {
     SheetValues sheet;
 };
 
-constexpr DepthValues ScaleBonuses(const DepthCoefficients& counts, unsigned depth) {
-    DepthValues target{};
-    for (std::size_t i = 0; i < target.size(); ++i) {
+constexpr RunBonuses ScaleBonuses(const DepthCoefficients& counts, unsigned depth) {
+    RunBonuses target{};
+    target.back() = depth >= 1 && depth <= 20 ? 200 : 0;
+    for (std::size_t i = 0; i < kEffects.size(); ++i) {
         if (counts.inscriptions[i]) target[i] = Bonus(kEffects[i], counts.inscriptions[i], depth);
         if (counts.gear[i]) target[i] += counts.gear[i] * GearBonus(depth);
     }
