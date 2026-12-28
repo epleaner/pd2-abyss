@@ -77,10 +77,29 @@ struct HeroKit {
 constexpr bool IsHero(int monster) {
     return monster >= 1183 && monster <= 1189;
 }
-// Halve the entire curve, not the multiplier as depth increases: a falling
-// multiplier can overpower the underlying growth between gear promotions.
-constexpr int TwinHit(int scaled) {
-    return scaled > 0 ? scaled / 2 + scaled % 2 : scaled;
+// One budget per impact, not per element. Above 1,000 damage the excess
+// tapers toward another 1,000, even when weapon and depth bonuses coincide.
+constexpr int HitBudget(std::int64_t raw, bool twin) {
+    if (raw <= 0) return 0;
+    const int divisor = twin ? 3 : 2;
+    const auto reduced = (raw + divisor - 1) / divisor;
+    constexpr int knee = 1000 * 256;
+    if (reduced <= knee) return static_cast<int>(reduced);
+    return knee + static_cast<int>((reduced - knee) * knee / reduced);
+}
+
+inline void ReduceHit(int (&components)[7], int* meleeTotal, bool twin) {
+    std::int64_t sum = 0;
+    for (unsigned i = 0; i < 5; ++i)
+        if (components[i] > 0) sum += components[i];
+    const int budget = HitBudget(sum, twin);
+    for (unsigned i = 0; i < 5; ++i)
+        if (components[i] > 0)
+            components[i] = static_cast<int>((std::int64_t(components[i]) * budget + sum / 2) / sum);
+    // Poison and burn are rates, not additional instant damage.
+    for (unsigned i = 5; i < 7; ++i)
+        if (components[i] > 0) components[i] = HitBudget(components[i], twin);
+    if (meleeTotal && *meleeTotal > 0) *meleeTotal = HitBudget(*meleeTotal, twin);
 }
 constexpr bool FireCaster(int monster) { return monster == 1289 || monster == 1186; }
 constexpr bool Caster(int monster) {

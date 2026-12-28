@@ -6228,9 +6228,10 @@ bool ForgeEligibleEffects(UnitAny* player,
         for (size_t i = 0; i < learned.size(); ++i)
             if (learned[i]) excluded[i] = true;
     }
-    // The bounded owned-item chain is authoritative, not the cached item count.
+    // A certified retirement removed any uncollected drop. Only the Tome
+    // and owned tokens can still reserve that effect, not the old slot.
     for (const ZoneSlot& zone : zoneSlots)
-        if (zone.configured && zone.kind == Pending::ZoneKind::Forge &&
+        if (zone.configured && !zone.reusable && zone.kind == Pending::ZoneKind::Forge &&
             zone.forgeTokenDropped && zone.forgeSelection >= 0 &&
             static_cast<unsigned>(zone.forgeSelection) < excluded.size())
             excluded[static_cast<unsigned>(zone.forgeSelection)] = true;
@@ -6292,7 +6293,7 @@ bool ForgeAwardResolved(UnitAny* player, unsigned effect,
     return true;
 }
 bool ReconcileForgeAward(void* game, UnitAny* player, ZoneSlot& zone,
-    std::string& error) {
+    std::string& error, bool& cleanupUncertain) {
     if (!RoguelikeProgression::ForgeChoiceCommitted(
             zone.forgeSelection, zone.forgeTokenDropped) ||
         static_cast<unsigned>(zone.forgeSelection) >=
@@ -6340,7 +6341,8 @@ bool ReconcileForgeAward(void* game, UnitAny* player, ZoneSlot& zone,
         zone.forgeTokenId ^ static_cast<DWORD>(runActiveSerial);
     json token = DropForgeToken(game, player, effect, playerLevel, entropy);
     if (!token.value("ok", false)) {
-        error = token.value("cleanup_uncertain", false) ?
+        cleanupUncertain = token.value("cleanup_uncertain", false);
+        error = cleanupUncertain ?
             "Forge token reissue cleanup is uncertain" :
             "Forge token reissue failed safely";
         return false;
@@ -6351,17 +6353,34 @@ bool ReconcileForgeAward(void* game, UnitAny* player, ZoneSlot& zone,
 }
 
 
-bool PrepareForgeOffer(UnitAny* player, std::minstd_rand& random,
-    ZoneSlot& zone, std::string& error) {
+void PrepareForgeOffer(UnitAny* player, std::minstd_rand& random,
+    ZoneSlot& zone, std::string& warning) {
+    // A rolled portal outlives inventory changes. A missing Tome suppresses
+    // the optional reward, never the forward choices.
     std::array<bool, RoguelikeProgression::forgeEffectCount> excluded{};
-    if (!ForgeEligibleEffects(player, excluded, error)) return false;
-    // The player may finish the Tome after this portal was rolled. In that
-    // case the Summit still has its three exits, just no unearned reward.
+    if (!ForgeEligibleEffects(player, excluded, warning)) {
+        if (warning.empty()) warning = "Forge requires a carried Tome";
+        zone.forgeCount = 0;
+        return;
+    }
+    // Keep still-eligible saved offers in their original order on resume.
+    if (zone.forgeCount > zone.forgeEffects.size()) {
+        warning = "Forge outcome set is oversized";
+        zone.forgeCount = 0;
+        return;
+    }
+    unsigned kept = 0;
+    for (unsigned i = 0; i < zone.forgeCount; ++i) {
+        const auto effect = zone.forgeEffects[i];
+        if (effect < excluded.size() && !excluded[effect])
+            zone.forgeEffects[kept++] = effect;
+    }
+    zone.forgeCount = kept;
+    if (kept) return;
     std::array<RoguelikeProgression::ForgeEffect, 3> selected{};
     zone.forgeCount = RoguelikeProgression::SelectForgeEffects(excluded, random, selected);
     for (unsigned index = 0; index < zone.forgeCount; ++index)
         zone.forgeEffects[index] = static_cast<std::uint8_t>(selected[index]);
-    return true;
 }
 
 
@@ -7710,7 +7729,7 @@ void AppendForgeLeaseReleaseError(ZoneSlot& zone, std::string& message) {
     if (!ReleaseSummitRoomLeases(zone, error)) message += "; " + error;
 }
 bool FindSummitLanding(Room1* room, const RunTile& center, RunTile& landing,
-    const RoguelikeSummitGeometry::EncounterPreset* smallPreset = nullptr) {
+    const RoguelikeSummitGeometry::EncounterPreset* smallPreset = nullptr, bool forge = false) {
     static constexpr std::array<RunTile, 9> offsets{{
         {0,0}, {0,1}, {1,0}, {-1,0}, {0,-1},
         {1,1}, {-1,1}, {1,-1}, {-1,-1}}};
@@ -7725,8 +7744,9 @@ bool FindSummitLanding(Room1* room, const RunTile& center, RunTile& landing,
     }
     // On recycled floors the center can be walkable but lack a clear 3x3
     // footprint. Stay connected to it and leave room for all three exits.
-    if (!smallPreset || !RunFloorOpen(room->Coll, center.x, center.y, center)) return false;
-    const auto exits = RoguelikeSummitGeometry::PortalTriangle({center.x, center.y}, nullptr, smallPreset);
+    if ((!smallPreset && !forge) || !RunFloorOpen(room->Coll, center.x, center.y, center)) return false;
+    const auto exits = forge ? RoguelikeSummitGeometry::ForgeExits({center.x, center.y}) :
+        RoguelikeSummitGeometry::PortalTriangle({center.x, center.y}, nullptr, smallPreset);
     for (const RunTile step : {RunTile{0,1}, RunTile{-1,0}, RunTile{1,0}, RunTile{0,-1}}) {
         for (int distance = 1; distance <= 4; ++distance) {
             const RunTile tile{center.x + step.x * distance, center.y + step.y * distance};
@@ -7822,7 +7842,8 @@ bool PrepareSummitRooms(Act* act, int level, Level* area, ZoneSlot& zone,
                 zone, portalRoom, error))
             goto rollback;
     }
-    if (!FindSummitLanding(centerRoom, center, landing, zone.smallPreset)) {
+    if (!FindSummitLanding(centerRoom, center, landing, zone.smallPreset,
+            zone.kind == Pending::ZoneKind::Forge)) {
         error = "no safe landing near the authenticated event center";
         goto rollback;
     }
@@ -8028,40 +8049,54 @@ bool PlanSummitForgeLayout(Room1* room, UnitAny* player, int level,
     std::vector<BYTE> reachable(floor.owners.size()), checked(floor.owners.size());
     std::vector<size_t> queue, checkedQueue;
     WalkChoiceFloor(floor, entry, nullptr, reachable, queue);
-    const size_t centerIndex = floor.Index(center.x, center.y);
-    if (!reachable[centerIndex]) return false;
+    // The Summit center is a reference point, not an interaction target.
+    // Certify every lectern and portal from the actual landing instead.
+    const bool forge = zoneSlots[level].kind == Pending::ZoneKind::Forge;
+    if (!forge && !reachable[floor.Index(center.x, center.y)]) return false;
     layout = {};
     layout.portalRoom = room;
     layout.actorCount = actorCount;
     const auto altars = RoguelikeSummitGeometry::ForgeAltars(center);
-    const auto exits = zoneSlots[level].kind == Pending::ZoneKind::Forge ?
-        RoguelikeSummitGeometry::ForgeExits(center) :
+    const auto leased = [&](Room1* target) {
+        const auto& zone = zoneSlots[level];
+        for (unsigned index = 0; index < zone.summitRoomLeaseCount; ++index) {
+            const auto& lease = zone.summitRoomLeases[index];
+            if (lease.held && lease.room2 == target->pRoom2) return true;
+        }
+        return false;
+    };
+    const auto compact = [&] {
+        return forge && leased(room) && PlanRunLayout(room, player, actorCount, layout, true, true);
+    };
+    const auto exits = forge ? RoguelikeSummitGeometry::ForgeExits(center) :
         RoguelikeSummitGeometry::PortalTriangle(center, zoneSlots[level].preset, zoneSlots[level].smallPreset);
     for (unsigned i = 0; i < actorCount + exits.size(); ++i) {
         const bool altar = i < actorCount;
         const unsigned index = altar ? i : i - actorCount;
         const auto ideal = altar ? altars[index] : exits[index];
         bool placed = false;
-        // Keep lecterns fixed; allow a small exit nudge for room-edge clearance.
-        const int radius = altar ? 0 : 3;
+        // Recycled rooms can retain collision at the authored footprints.
+        // Prefer the original triangles, then search within the leased floor.
+        const int radius = forge ? 6 : 3;
         for (int distance = 0; distance <= radius && !placed; ++distance) {
             for (int dy = -distance; dy <= distance && !placed; ++dy) {
                 const int dx = distance - std::abs(dy);
                 for (int sign = -1; sign <= (dx ? 1 : -1); sign += 2) {
                     const RunTile tile{ideal.x + sign * dx, ideal.y + dy};
                     if (!floor.Contains(tile.x, tile.y)) continue;
+                    if (forge) {
+                        const auto tooClose = [&](RunTile other) { return RunTileDistance(tile, other) < 5; };
+                        const auto actorsEnd = layout.actors.begin() + (altar ? index : actorCount);
+                        if (RunTileDistance(tile, entry) <= 2 ||
+                            std::any_of(layout.actors.begin(), actorsEnd, tooClose) ||
+                            (!altar && std::any_of(layout.portals.begin(), layout.portals.begin() + index, tooClose)))
+                            continue;
+                    }
                     const auto cell = floor.Index(tile.x, tile.y);
                     const uint16_t owner = floor.owners[cell];
                     if (!reachable[cell] || !owner || owner == UINT16_MAX) continue;
                     const ChoiceFloor::Room& target = floor.rooms[owner - 1];
-                    bool leased = false;
-                    for (unsigned lease = 0;
-                         lease < zoneSlots[level].summitRoomLeaseCount; ++lease) {
-                        const auto& held = zoneSlots[level].summitRoomLeases[lease];
-                        if (held.held && held.room2 == target.room->pRoom2)
-                            leased = true;
-                    }
-                    if (!leased || !RunTileFree(target.room, target.map, tile.x, tile.y))
+                    if (!leased(target.room) || !RunTileFree(target.room, target.map, tile.x, tile.y))
                         continue;
                     if (altar) {
                         layout.actors[index] = tile;
@@ -8075,9 +8110,9 @@ bool PlanSummitForgeLayout(Room1* room, UnitAny* player, int level,
                 }
             }
         }
-        if (!placed) return false;
+        if (!placed) return compact();
     }
-    return ChoicePortalsAccessible(floor, entry, layout, checked, checkedQueue);
+    return ChoicePortalsAccessible(floor, entry, layout, checked, checkedQueue) || compact();
 }
 
 bool PlanSanctuaryLayout(Room1* current, UnitAny* player, RunLayout& layout) {
@@ -9683,17 +9718,13 @@ bool RefreshMarketInventory(void* game, const std::array<int, 4>& classes) {
 
 json CreateForgeEvent(void* game, UnitAny* player, int level,
     ZoneSlot& zone, const RunLayout& layout) {
-    if (zone.forgeCount > 3) {
-        runEncounters[level] = 3;
-        runError = "Forge outcome set is oversized";
-        return Failure(runError);
-    }
     if (zone.forgeSelection >= 0) {
         std::string reconcileError;
-        if (!ReconcileForgeAward(game, player, zone, reconcileError)) {
-            runEncounters[level] = 3;
-            runError = reconcileError;
-            return Failure(runError);
+        bool cleanupUncertain = false;
+        if (!ReconcileForgeAward(game, player, zone, reconcileError, cleanupUncertain)) {
+            json failure = Failure(reconcileError);
+            failure["cleanup_uncertain"] = cleanupUncertain;
+            return failure;
         }
         return {{"ok", true}, {"status", "forge_selection_restored"},
             {"objects", json::array()}};
@@ -9767,24 +9798,8 @@ bool PlanNonCombatLayout(UnitAny* player, int level, const ZoneSlot& zone, RunLa
 }
 json CompleteNonCombatZone(void* game, UnitAny* player, int level,
     ZoneSlot& zone) {
-    if (zone.kind == Pending::ZoneKind::Forge && !zone.forgeCount &&
-        zone.forgeSelection < 0) {
-        const DWORD frame = *reinterpret_cast<const DWORD*>(
-            reinterpret_cast<const BYTE*>(game) + 0xA8);
-        const unsigned seed = zone.testOnly ?
-            static_cast<unsigned>(runActiveSerial ^ player->dwUnitId ^
-                (level * 2654435761u)) :
-            GetTickCount() ^ frame ^ (level * 2654435761u);
-        std::minstd_rand random(seed ? seed : 1);
-        std::string error;
-        if (!PrepareForgeOffer(player, random, zone, error)) {
-            runEncounters[level] = 3;
-            runError = error.empty() ?
-                "Forge has no eligible Tome upgrades" : error;
-            AppendForgeLeaseReleaseError(zone, runError);
-            return Failure(runError);
-        }
-    }
+    const bool forge = zone.kind == Pending::ZoneKind::Forge;
+    if (forge) runEncounters[level] = kEncounterBuilding;
     ServerMonsters::Request inspect;
     inspect.operation = ServerMonsters::Operation::Area;
     json census = ServerMonsters::Execute(game, player, inspect);
@@ -9797,8 +9812,28 @@ json CompleteNonCombatZone(void* game, UnitAny* player, int level,
         if (zone.summitRoomLeaseCount) AppendForgeLeaseReleaseError(zone, runError);
         return Failure(runError);
     }
+    std::string forgeWarning;
+    if (forge && zone.forgeSelection < 0) {
+        const DWORD frame = *reinterpret_cast<const DWORD*>(
+            reinterpret_cast<const BYTE*>(game) + 0xA8);
+        const unsigned seed = zone.testOnly ?
+            static_cast<unsigned>(runActiveSerial ^ player->dwUnitId ^
+                (level * 2654435761u)) :
+            GetTickCount() ^ frame ^ (level * 2654435761u);
+        std::minstd_rand random(seed ? seed : 1);
+        PrepareForgeOffer(player, random, zone, forgeWarning);
+    }
     RunLayout layout{};
     if (!PlanNonCombatLayout(player, level, zone, layout)) {
+        if (forge) {
+            // No mutation yet. Keep leases for the normal placement retry;
+            // never submit a partial layout to the portal constructor.
+            runEncounters[level] = kEncounterDegraded;
+            runEncounterWarning = "Forge formation obstructed; placing exits only";
+            runCleared[level] = true;
+            ServerSpawns::OfferChoices(game, level);
+            return {{"ok", true}, {"status", "event_layout_skipped"}};
+        }
         if (zone.kind == Pending::ZoneKind::Shrine ||
             zone.kind == Pending::ZoneKind::Merchant || SummitEvent(zone.kind)) {
             runEncounters[level] = 3;
@@ -9898,6 +9933,13 @@ json CompleteNonCombatZone(void* game, UnitAny* player, int level,
     } else if (zone.kind == Pending::ZoneKind::Shrine) {
         event = CreateSanctuaryEvent(game, player, level, zone, layout);
     }
+    if (forge && !event.value("ok", false) && !event.value("cleanup_uncertain", false)) {
+        // No award was issued or all created lecterns were safely retired.
+        // Preserve any committed selection; it must never become a fresh roll.
+        zone.forgeObjectIds.fill(0);
+        forgeWarning = event.value("error", std::string("Forge lecterns unavailable"));
+        event = {{"ok", true}, {"status", "forge_reward_skipped"}};
+    }
     if (!event.value("ok", false)) {
         runEncounters[level] = 3;
         runError = event.value("cleanup_uncertain", false) ?
@@ -9917,7 +9959,8 @@ json CompleteNonCombatZone(void* game, UnitAny* player, int level,
         for (unsigned i = 0; i < runChestIds[level].size(); ++i)
             runChestIds[level][i] = event["chests"][i]["object_id"].get<DWORD>();
     }
-    runEncounters[level] = 2;
+    runEncounters[level] = forgeWarning.empty() ? 2 : kEncounterDegraded;
+    if (!forgeWarning.empty()) runEncounterWarning = std::move(forgeWarning);
     runCleared[level] = true; // Entry progress, never a kill-certified bonus level.
     if (!runResume.active) AbyssTelemetry::Outcome(AbyssTelemetry::EventReady);
     if (zone.kind == Pending::ZoneKind::Merchant)
@@ -15018,7 +15061,8 @@ void ScaleRoguelikeDamage(void* game, UnitAny* attacker, UnitAny* defender,
     }
     const auto uber = RoguelikeUber::ForMonster(UberRoot(game, level), owner->dwTxtFileNo);
     const bool twin = RoguelikeInvaders::IsHero(owner->dwTxtFileNo);
-    if (!nativeLevel && depth <= 99 && !uber.damageBP && !twin) return;
+    const bool invader = twin || RoguelikeInvaders::CompanyFor(owner->dwTxtFileNo);
+    if (!nativeLevel && depth <= 99 && !uber.damageBP && !invader) return;
     // Physical, fire, lightning, magic, cold, poison rate and burn rate.
     // Duration, drain, stun and other fields are not damage components.
     constexpr size_t components[] = {8, 0x10, 0x1c, 0x20, 0x24, 0x28, 0x14};
@@ -15033,12 +15077,16 @@ void ScaleRoguelikeDamage(void* game, UnitAny* attacker, UnitAny* defender,
             (int64_t(original) * zoneSlots[level].configuredRow.wMonLvl[0] +
                 nativeLevel / 2) / nativeLevel : original;
         if (value > INT_MAX) return;
-        scaled[i] = RoguelikeUber::ScaleHit(static_cast<int>(value), depth, uber);
-        if (twin) scaled[i] = RoguelikeInvaders::TwinHit(scaled[i]);
-        if (value > 0 && (depth > 99 || twin)) {
-            hitBefore[i] = static_cast<int>(value);
-            hitAfter[i] = scaled[i];
-        }
+        scaled[i] = invader && !projectile ? original :
+            RoguelikeUber::ScaleHit(static_cast<int>(value), depth, uber);
+        if (depth > 99 || invader) hitBefore[i] = static_cast<int>(value);
+    }
+    if (invader) {
+        // S14 ProjectDiablo +305A8B recomputes projectile totals only.
+        // Melee already carries the mitigated HP debit consumed at +305B16.
+        if (!projectile && !Readable(damage, 0x50)) return;
+        RoguelikeInvaders::ReduceHit(scaled,
+            projectile ? nullptr : reinterpret_cast<int*>(bytes + 0x4c), twin);
     }
     if (nativeLevel && (!runDamageNativeLevel || (projectile && !runDamageMissile)))
         for (unsigned i = 0; i < std::size(components); ++i) {
@@ -15065,8 +15113,10 @@ void ScaleRoguelikeDamage(void* game, UnitAny* attacker, UnitAny* defender,
                 }
             }
     }
-    for (unsigned i = 0; i < std::size(components); ++i)
+    for (unsigned i = 0; i < std::size(components); ++i) {
+        if (depth > 99 || invader) hitAfter[i] = scaled[i];
         *reinterpret_cast<int*>(bytes + components[i]) = scaled[i];
+    }
     if (nativeLevel) {
         ++runScaledHits;
         if (projectile) ++runScaledMissileHits;

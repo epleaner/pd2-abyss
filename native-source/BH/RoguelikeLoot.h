@@ -287,7 +287,6 @@ constexpr unsigned NamedLevelWeight(int depth, int baseLevel, int rowLevel) noex
 // S14 UniqueItems index keys, not localized labels or shared base codes.
 constexpr unsigned UniqueChaseWeight(std::string_view name) noexcept {
     name = name.substr(0, name.find('\0'));
-    if (name == "Tyrael's Might") return 1;
     if (name == "Windforce" || name == "Griffon's Eye" || name == "Deaths's Web" ||
         name == "Arachnid Mesh" || name == "Frozen Sorrow" || name == "Doom's Finger")
         return 5;
