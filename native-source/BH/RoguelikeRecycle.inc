@@ -165,7 +165,9 @@ Action Classify(UnitAny* player, int source, Room1* room, UnitAny* unit) {
             // inventory destruction for interactable NPCs; never walk their stock.
             const bool merchant = zoneSlots[source].kind == Kind::Merchant && row.dwFlags.bNPC &&
                 row.dwFlags.bInteract && RoguelikeMarketVendor(unit->dwTxtFileNo);
-            if (!merchant && (row.dwFlags.bNPC || row.dwFlags.binTown || row.dwFlags.bInteract ||
+            const bool tyrael = zoneSlots[source].kind == Kind::Shrine && row.dwFlags.bNPC &&
+                row.dwFlags.bInteract && OwnedTyrael(source, unit);
+            if (!merchant && !tyrael && (row.dwFlags.bNPC || row.dwFlags.binTown || row.dwFlags.bInteract ||
                 D2COMMON_GetUnitStat(unit, STAT_ALIGNMENT, 0) != 0)) return Action::Reject;
         }
     } else return Action::Reject;

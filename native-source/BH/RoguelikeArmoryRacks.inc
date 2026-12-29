@@ -21,7 +21,8 @@ bool PlanSummitContainers(Room1* current, UnitAny* player, int level, RunLayout&
     const RunTile entry{player->pPath->xPos, player->pPath->yPos};
     if (!BuildChoiceFloor(area, entry, floor)) return false;
     const ZoneSlot& zone = zoneSlots[level];
-    const int exitClearance = zone.preset == &RoguelikeSummitGeometry::kImbueHall ? 10 : 5;
+    const int exitClearance = zone.kind == Pending::ZoneKind::Shrine ? 9 :
+        zone.preset == &RoguelikeSummitGeometry::kImbueHall ? 10 : 5;
     std::vector<BYTE> free(floor.owners.size()); // 0 unknown, 1 blocked, 2 usable
     std::vector<BYTE> visited(floor.owners.size());
     std::vector<size_t> queue;
@@ -45,10 +46,14 @@ bool PlanSummitContainers(Room1* current, UnitAny* player, int level, RunLayout&
     };
     layout.actorCount = count + (guard != nullptr);
     const bool fallen = zone.kind == Pending::ZoneKind::TreasureFallen;
+    const bool sanctuary = zone.preset == &RoguelikeSummitGeometry::kKurastTemple;
     auto tryShape = [&](int midX, int midY, int step) {
         for (unsigned i = 0; i < count; ++i) {
             const RunTile delta = offset(i, step);
-            const RunTile tile{midX + delta.x, midY + delta.y};
+            // Moving the outdoor ring must never move the indoor stash or Tyrael.
+            const bool indoor = sanctuary && i >= 7;
+            const RunTile tile{(indoor ? center.x : midX) + delta.x,
+                               (indoor ? center.y : midY) + delta.y};
             if (fallen && RunTileDistance(entry, tile) < RoguelikeProgression::entryClearance)
                 return false;
             Room1* room = containerRoom(tile);
@@ -58,9 +63,12 @@ bool PlanSummitContainers(Room1* current, UnitAny* player, int level, RunLayout&
         }
         // Clear actor sites alone can straddle walls. Require open floor
         // throughout the formation, including the interior of each ring.
-        if (zone.smallPreset) {
-            RunTile lo = layout.actors[0], hi = lo;
-            for (unsigned i = 1; i < count; ++i) {
+        if (zone.smallPreset || sanctuary) {
+            // Certify the circle's interior, then check access to every group below.
+            const unsigned first = sanctuary ? 1 : 0; // The well sits outside the ring.
+            const unsigned formation = sanctuary ? 7 : count;
+            RunTile lo = layout.actors[first], hi = lo;
+            for (unsigned i = first + 1; i < formation; ++i) {
                 const RunTile tile = layout.actors[i];
                 lo.x = (std::min)(lo.x, tile.x); lo.y = (std::min)(lo.y, tile.y);
                 hi.x = (std::max)(hi.x, tile.x); hi.y = (std::max)(hi.y, tile.y);

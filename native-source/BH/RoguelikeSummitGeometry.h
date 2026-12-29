@@ -48,6 +48,9 @@ inline constexpr EventPreset kPalace{50, 16, 19, 14, 79, 0,
     "DATA\\GLOBAL\\TILES\\Act2\\Palace\\Harem2.ds1", {64, 48}};
 inline constexpr EventPreset kCourtyard{81, 16, 16, 22, 4095, 0,
     "DATA\\GLOBAL\\TILES\\Act3\\Kurast\\MetroTemple2.ds1", {51, 51}, 647};
+// Kurast Bazaar supplies the temple warp graphics; Lower Kurast has none.
+inline constexpr EventPreset kKurastTemple{80, 16, 16, 22, 4095, 0,
+    "DATA\\GLOBAL\\TILES\\Act3\\Kurast\\BurbsTemple2.ds1", {47, 63}, 630};
 constexpr EventPreset At(EventPreset preset, Tile plaza) noexcept {
     preset.plaza = plaza;
     return preset;
@@ -181,6 +184,28 @@ inline constexpr std::array<ContainerRing, 3> kContainerRings{{
     {{{-6,-6}, {1,-5}, {7,3}, {3,7}, {-5,1}}},
     {{{-5,-5}, {0,-5}, {5,2}, {2,5}, {-5,0}}},
 }};
+// Keep the exit row below the landing and the shrine ring in the forecourt.
+constexpr std::array<Tile, 3> SanctuaryExits(Tile center) noexcept {
+    return {{{center.x + 2, center.y + 12}, {center.x + 8, center.y + 8},
+             {center.x + 14, center.y + 4}}};
+}
+constexpr Tile SanctuaryOffset(unsigned index, int step) noexcept {
+    // Fixed interior sites behind the south doorway, clear of its approach.
+    if (index >= 7) {
+        const Tile site = index == 7 ? Tile{19, 19} : Tile{31, 21};
+        return {site.x - kKurastTemple.plaza.x, site.y - kKurastTemple.plaza.y};
+    }
+    // Project the well below the ring, leaving the chest inside.
+    const Tile offset = index < 2 ? (index ? Tile{-2, 2} : Tile{9, 10}) :
+        kContainerRings[4 - step][index - 2];
+    return {offset.x - 13, offset.y - 11};
+}
+constexpr std::array<Tile, 3> SanctuaryAnchors(Tile center) noexcept {
+    auto anchors = Triangle(center);
+    const Tile stash = SanctuaryOffset(7, 4);
+    anchors[1] = {center.x + stash.x, center.y + stash.y};
+    return anchors;
+}
 constexpr Tile kHellforgeOffset{-10, -2};
 constexpr std::array<Tile, 3> PortalTriangle(Tile center, const EventPreset* preset = nullptr,
     const EncounterPreset* encounter = nullptr) noexcept {

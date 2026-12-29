@@ -2195,12 +2195,18 @@ json Execute(void* game, UnitAny* serverPlayer, const Request& request) {
     }
     return result;
 }
-json SpawnEventNpc(void* game, UnitAny* player, int classId, int x, int y) {
+json SpawnEventNpc(void* game, UnitAny* player, int classId, int x, int y, Room1* plannedRoom) {
     Room1* room = nullptr;
     DWORD level = 0;
     std::string error;
     if (!game || !Context(player, room, level) || IsTown(level) || !Bind(error))
         return Failure("field NPC constructor context unavailable: " + error);
+    if (plannedRoom) {
+        if (!Valid(plannedRoom) || !Valid(plannedRoom->pRoom2) ||
+            plannedRoom->pRoom2->pLevel != room->pRoom2->pLevel)
+            return Failure("field NPC room changed before construction");
+        room = plannedRoom;
+    }
     sgptDataTable* table = Tables();
     if (!table || classId < 0 || static_cast<DWORD>(classId) >= table->dwMonStatsRecs ||
         !table->pMonStatsTxt[classId].dwFlags.bNPC ||

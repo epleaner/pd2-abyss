@@ -27,7 +27,11 @@ else:
 
 
 _TABLE = re.compile(r"data/global/excel/[A-Za-z0-9_-]+\.txt\Z")
+REVIVE_OVERLAY = "data/global/excel/overlay.txt"
+REVIVE_STATES = "data/global/excel/states.txt"
 _ROW_TEMPLATE_KEYS = {
+    REVIVE_OVERLAY: "overlay",
+    REVIVE_STATES: "state",
     "data/global/excel/levels.txt": "Id",
     "data/global/excel/treasureclassex.txt": "Treasure Class",
     "data/global/excel/lvlprest.txt": "Def",
@@ -431,6 +435,9 @@ def _template_rows(data, operation):
     rows = [line.rstrip(b"\r\n").decode("cp1252").split("\t") for line in lines[1:]]
     if any(len(row) != len(header) for row in rows):
         raise ValueError("Malformed template table row")
+    # Server toggles address physical state rows 245–247.
+    if operation["table"] == REVIVE_STATES and len(rows) != 245:
+        raise ValueError("Unexpected S14 revive table size")
     keys = [row[key_index] for row in rows]
     if len([key for key in keys if key]) != len({key for key in keys if key}):
         raise ValueError("Template table keys must be unique")
@@ -484,6 +491,23 @@ def _template_rows(data, operation):
     return b"".join(lines)
 
 
+def revive_templates():
+    """Borrow installed frames, not the Assassin's progressive skill states."""
+    overlays, states = [], []
+    for count, suffix in enumerate("ABC", 1):
+        key = f"abyss_revive_{count}"
+        overlays.append({"key": key, "cells": {
+            "Filename": f"expansion\\MISSILE_A_{suffix}", "Yoffset": "22"}})
+        states.append({"key": key, "cells": {"id": str(244 + count), "overlay1": key}})
+    return [
+        {"table": path, "key_column": _ROW_TEMPLATE_KEYS[path],
+         "template_key": source, "updates": [], "additions": rows}
+        for path, source, rows in (
+            (REVIVE_OVERLAY, "progressive_damage_1", overlays),
+            (REVIVE_STATES, "none", states))
+    ]
+
+
 def _validated_row_templates(operations, baseline):
     if not isinstance(operations, list) or len(operations) > len(_ROW_TEMPLATE_KEYS):
         raise ValueError("Too many row-template operations")
@@ -496,6 +520,8 @@ def _validated_row_templates(operations, baseline):
         path = _table(operation["table"])
         if path not in inventory or operation["key_column"] != _ROW_TEMPLATE_KEYS.get(path):
             raise ValueError("Only keyed source tables with an approved template key can be cloned")
+        if path in (REVIVE_OVERLAY, REVIVE_STATES) and operation not in revive_templates():
+            raise ValueError("Only the private revive visuals may be appended")
         if path in (_MONSTATS, _MONSTATS2) and operation["updates"]:
             raise ValueError("Monster templates cannot replace stock classes")
         paths.append(path)

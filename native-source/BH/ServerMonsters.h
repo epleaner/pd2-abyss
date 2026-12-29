@@ -61,6 +61,6 @@ bool EnableNaturalZone(void* game, const std::string& epoch, int level,
 bool PopulateLevelRooms(void* game, UnitAny* player, int level, std::string& error,
     bool refill = false);
 nlohmann::json SpawnEventNpc(void* game, UnitAny* serverPlayer, int classId,
-    int x, int y);
+    int x, int y, Room1* plannedRoom = nullptr);
 void Clear();
 }
