@@ -6359,6 +6359,8 @@ bool ForgeEligibleEffects(UnitAny* player,
         return false;
     }
     unsigned visited = 0, tomeCount = 0;
+    unsigned learnedCount = 0, learnedMask = 0, tokens = 0, reserved = 0;
+    int location = -1;
     for (UnitAny* item = D2COMMON_GetItemFromInventory(inventory); item;
          item = D2COMMON_GetNextItemFromInventory(item)) {
         if (++visited > 4096 || !Readable(item, sizeof(UnitAny)) ||
@@ -6383,10 +6385,14 @@ bool ForgeEligibleEffects(UnitAny* player,
             const char* token = RoguelikeProgression::ForgeToken(
                 static_cast<RoguelikeProgression::ForgeEffect>(effect));
             if (data->dwQuality == 2 && !memcmp(text->szCode, token, 3) &&
-                (text->szCode[3] == ' ' || text->szCode[3] == '\0'))
+                (text->szCode[3] == ' ' || text->szCode[3] == '\0')) {
+                tokens |= 1u << effect;
                 excluded[effect] = true;
+            }
         }
-        if (!carried || !IsBankedTomeItem(data, text)) continue;
+        if (!IsBankedTomeItem(data, text)) continue;
+        if (!tomeCount) location = data->ItemLocation;
+        if (!carried) continue;
         if (++tomeCount > 1) {
             error = "multiple owned normal Tomes make Forge eligibility ambiguous";
             return false;
@@ -6395,15 +6401,26 @@ bool ForgeEligibleEffects(UnitAny* player,
             return D2COMMON_GetUnitStat(item, stat, 0);
         });
         for (size_t i = 0; i < learned.size(); ++i)
-            if (learned[i]) excluded[i] = true;
+            if (learned[i]) {
+                ++learnedCount;
+                learnedMask |= 1u << i;
+                excluded[i] = true;
+            }
     }
     // A certified retirement removed any uncollected drop. Only the Tome
     // and owned tokens can still reserve that effect, not the old slot.
     for (const ZoneSlot& zone : zoneSlots)
         if (zone.configured && !zone.reusable && zone.kind == Pending::ZoneKind::Forge &&
             zone.forgeTokenDropped && zone.forgeSelection >= 0 &&
-            static_cast<unsigned>(zone.forgeSelection) < excluded.size())
+            static_cast<unsigned>(zone.forgeSelection) < excluded.size()) {
+            reserved |= 1u << zone.forgeSelection;
             excluded[static_cast<unsigned>(zone.forgeSelection)] = true;
+        }
+    char detail[144];
+    snprintf(detail, sizeof(detail), "carried=%u storage=%d learned=%u mask=%05x tokens=%05x reserved=%05x available=%u",
+        tomeCount, location, learnedCount, learnedMask,
+        tokens, reserved, static_cast<unsigned>(std::count(excluded.begin(), excluded.end(), false)));
+    AbyssTrace("altar.pool", player, detail);
     error.clear();
     return tomeCount == 1;
 }
@@ -6813,13 +6830,31 @@ bool RefreshDepthMagic(void* game, UnitAny* player, std::string& error) {
     }
     DepthCoefficients coefficients{};
     if (!OwnedDepthCoefficients(player, coefficients, error)) {
+        AbyssTrace("altar.read_failed", player, error);
         depthSnapshot.store({}, std::memory_order_release);
         return false;
     }
     const auto target = RoguelikeDepthMagic::ScaleBonuses(coefficients, depth);
     if (!ApplyDepthState(game, player, area, target, error)) {
+        AbyssTrace("altar.apply_failed", player, error);
         depthSnapshot.store({}, std::memory_order_release);
         return false;
+    }
+    // A scroll can be cubed mid-room. Log changes, not every stat pulse.
+    static std::uint64_t lastRun = 0;
+    static RoguelikeDepthMagic::DepthValues lastInscriptions{};
+    if (lastRun != runActiveSerial || lastInscriptions != coefficients.inscriptions) {
+        lastRun = runActiveSerial;
+        lastInscriptions = coefficients.inscriptions;
+        unsigned mask = 0, count = 0;
+        for (unsigned i = 0; i < lastInscriptions.size(); ++i)
+            if (lastInscriptions[i]) {
+                mask |= 1u << i;
+                ++count;
+            }
+        char detail[64];
+        snprintf(detail, sizeof(detail), "active=%u mask=%05x", count, mask);
+        AbyssTrace("altar.applied", player, detail);
     }
     depthSnapshot.store({player->dwUnitId, area, static_cast<unsigned>(depth),
         ReadZoneSheet(player)}, std::memory_order_release);
@@ -10058,6 +10093,10 @@ json CompleteNonCombatZone(void* game, UnitAny* player, int level,
             GetTickCount() ^ frame ^ (level * 2654435761u);
         std::minstd_rand random(seed ? seed : 1);
         PrepareForgeOffer(player, random, zone, forgeWarning);
+        std::string choices = "count=" + std::to_string(zone.forgeCount);
+        for (unsigned i = 0; i < zone.forgeCount; ++i)
+            choices += " " + std::to_string(zone.forgeEffects[i]);
+        AbyssTrace("altar.choices", player, choices + " " + forgeWarning);
     }
     RunLayout layout{};
     if (!PlanNonCombatLayout(player, level, zone, layout)) {
@@ -10066,6 +10105,7 @@ json CompleteNonCombatZone(void* game, UnitAny* player, int level,
             // never submit a partial layout to the portal constructor.
             runEncounters[level] = kEncounterDegraded;
             runEncounterWarning = "Forge formation obstructed; placing exits only";
+            AbyssTrace("altar.skipped", player, runEncounterWarning);
             runCleared[level] = true;
             ServerSpawns::OfferChoices(game, level);
             return {{"ok", true}, {"status", "event_layout_skipped"}};
@@ -10169,6 +10209,8 @@ json CompleteNonCombatZone(void* game, UnitAny* player, int level,
     } else if (zone.kind == Pending::ZoneKind::Shrine) {
         event = CreateSanctuaryEvent(game, player, level, zone, layout);
     }
+    if (forge) AbyssTrace("altar.lecterns", player,
+        event.value("status", std::string("failed")) + " " + event.value("error", std::string()));
     if (forge && !event.value("ok", false) && !event.value("cleanup_uncertain", false)) {
         // No award was issued or all created lecterns were safely retired.
         // Preserve any committed selection; it must never become a fresh roll.
@@ -11308,6 +11350,7 @@ int CompleteForgeChoice(void* game, UnitAny* player, int level,
     DWORD objectId, std::string& rejectionReason) {
     rejectionReason.clear();
     auto reject = [&](const std::string& reason) {
+        AbyssTrace("altar.rejected", player, "object=" + std::to_string(objectId) + " " + reason);
         rejectionReason = reason;
         if (rejectionReason.size() > 128) rejectionReason.resize(128);
         return 3;
@@ -11386,6 +11429,8 @@ int CompleteForgeChoice(void* game, UnitAny* player, int level,
     forge.forgeTokenDropped = true;
     AbyssTelemetry::Outcome(AbyssTelemetry::Tome, effect + 1);
     forge.forgeTokenId = token["item_id"].get<DWORD>();
+    AbyssTrace("altar.dropped", player, "effect=" + std::to_string(effect) +
+        " token=" + std::to_string(forge.forgeTokenId));
     RollUberSource(game, player, nullptr, forge, RoguelikeUberSources::Forge);
     for (unsigned index = 0; index < forge.forgeCount; ++index) {
         const DWORD id = forge.forgeObjectIds[index];
@@ -13202,7 +13247,8 @@ void ActivateWaypoint(int depth) {
         waypointDepth = previous;
         waypointZone = std::move(priorZone);
         runError = "waypoint activation failed: " + error;
-    }
+        AbyssTrace("waypoint.activation_failed", runPlayer, runError);
+    } else AbyssTrace("waypoint.activated", runPlayer, "previous=" + std::to_string(previous));
 }
 void CheckpointLivingRun(void* game, UnitAny* player) {
     const int level = runStage.load(std::memory_order_acquire);
@@ -13306,7 +13352,10 @@ json StartTownRun(void* game, UnitAny* player, bool automatic = false) {
         return Failure("saved route snapshot unavailable: " + error);
     }
     AbyssTrace(saved ? "town.saved_route" : "town.no_route", player,
-        saved ? "saved_waypoint=" + std::to_string(saved->waypointDepth) : "");
+        saved ? "saved_waypoint=" + std::to_string(saved->waypointDepth) +
+            " target=" + std::to_string(saved->rootLevel) +
+            " waypoint_pending=" + std::to_string(saved->waypointPending) +
+            " corpse=" + std::to_string(saved->waypointCorpse) : "");
     if (saved) {
         bool recovered = false;
         const bool waypoint = saved->waypointDepth != 0;
@@ -13423,6 +13472,9 @@ json BeginRunResume(void* game, UnitAny* player, const Pending& entry,
     const bool accepted = warp.value("ok", false) ||
         PortalArea(player, rootLevel);
     runArrivalLevel = 0;
+    if (waypointDepth) AbyssTrace(accepted ? "waypoint.resume_warp" : "waypoint.resume_failed",
+        player, "target=" + std::to_string(rootLevel) +
+        " death=" + std::to_string(runResume.waypointPending) + " " + warp.value("status", ""));
     if (!accepted) {
         runResume = {};
         CancelTownArm();
@@ -13449,10 +13501,14 @@ json BeginRunResume(void* game, UnitAny* player, const Pending& entry,
     if (waypointDepth) {
         // Save & Exit on the death screen bypasses the town resurrection.
         if ((runResume.waypointPending || !D2COMMON_GetUnitStat(player, STAT_HP, 0)) &&
-            !CharacterState::RestoreLivingOrStarterLife(game, player, runError))
+            !CharacterState::RestoreLivingOrStarterLife(game, player, runError)) {
+            AbyssTrace("waypoint.life_failed", player, runError);
             return Failure(runError);
-        if (!ServerSpawns::MoveWaypointCorpses(game, player, runError))
+        }
+        if (!ServerSpawns::MoveWaypointCorpses(game, player, runError)) {
+            AbyssTrace("waypoint.corpse_failed", player, runError);
             return Failure(runError);
+        }
     }
     ContinueRunResume(game, player);
     return {{"ok", true}, {"status", "resume_transition_requested"},
@@ -13484,6 +13540,8 @@ void ContinueRunResume(void* game, UnitAny* player) {
         if (runChoicePlacementPending.load(std::memory_order_acquire)) return;
     }
     if (!runError.empty()) return;
+    if (waypointDepth) AbyssTrace("waypoint.resumed", player,
+        "death=" + std::to_string(runResume.waypointPending));
     // A successful reconstruction isn't a save. Keep the last good file
     // until an atomic replacement or a verified death retires it.
     runResume = {};
@@ -14996,6 +15054,11 @@ void RollForwardOffers(void* game, int level, unsigned choiceCount, bool threeEx
         forgeHasChoices &&
         RoguelikeProgression::RollForgeOffer(progressed, forgeRandom);
     const bool firstForge = forgeOffered && progressed == RoguelikeProgression::firstForgeDepth;
+    const char* altar = waypointBoss ? "waypoint" :
+        zoneSlots[level].kind == Pending::ZoneKind::Forge ? "previous_altar" :
+        !forgeEligibilityError.empty() ? "inventory_error" : !forgeHasTome ? "no_tome" :
+        !forgeHasChoices ? "exhausted" : progressed < RoguelikeProgression::firstForgeDepth ?
+        "too_early" : forgeOffered ? "slot_unavailable" : "roll_missed";
     // Reserve the first exit before rolling optional events. Keep the first
     // Altar alongside the Market on floor five, even on a boss roll.
     const unsigned firstFree = marketFloor ? 1u : 0u;
@@ -15038,6 +15101,7 @@ void RollForwardOffers(void* game, int level, unsigned choiceCount, bool threeEx
         int target = 0;
         if (forgeOffered && index == forgeIndex && (firstForge || !BossZone(zone.kind))) {
             target = TakeZoneArena(pool, forgeOfferZone, themed, sourceAct, random);
+            altar = target ? "planned" : "no_summit";
             if (target) zone = forgeOfferZone;
         }
         if (!target) target = TakeZoneArena(pool, zone, themed, sourceAct, random);
@@ -15072,6 +15136,10 @@ void RollForwardOffers(void* game, int level, unsigned choiceCount, bool threeEx
         offers[plannedCount++] = zone;
         marketAllowed = marketAllowed && zone.kind != Pending::ZoneKind::Merchant;
     }
+    if (forgeOffered && plannedCount == 1 && BossZone(offers[0].kind)) altar = "boss_override";
+    AbyssTrace("altar.roll", runPlayer, "next=" + std::to_string(absoluteDepth) +
+        " roll_depth=" + std::to_string(progressed) + " result=" + altar + " " +
+        (forgeEligibilityError.empty() ? runError : forgeEligibilityError));
     if (threeExits && plannedCount != 3) {
         if (runError.empty()) runError = "event could not reserve all three forward destinations";
         return;
@@ -15126,6 +15194,12 @@ void OfferChoices(void* game, int level, const RunLayout* supplied) {
         json result = CreateTrigger(game, runPlayer, *choice,
             &planned.portals[index], planned.portalRooms[index] ?
                 planned.portalRooms[index] : planned.portalRoom);
+        if (zone.kind == Pending::ZoneKind::Forge || zoneSlots[level].waypointBoss ||
+            !result.value("ok", false))
+            AbyssTrace(zoneSlots[level].waypointBoss ? "waypoint.exit" : "altar.exit", runPlayer,
+                "slot=" + std::to_string(index) + " target=" + std::to_string(zone.level) +
+                " altar=" + std::to_string(zone.kind == Pending::ZoneKind::Forge) +
+                " " + result.value("status", ""));
         if (!result.value("ok", false) || !result.contains("object_id") ||
             !result["object_id"].is_number_unsigned()) {
             if (result.value("status", "") == "tile_obstructed") {
@@ -16551,6 +16625,7 @@ void RestoreRoguelikeZones(bool saveSnapshot) {
         // Save from the retained route only; the player can already be gone.
         std::string error;
         const bool saved = runDeathHandled.load() || SaveWaypointDeath(error);
+        AbyssTrace(saved ? "waypoint.exit_saved" : "waypoint.exit_failed", nullptr, error);
         snapshotStatus["saved"] = saved;
         if (!saved) snapshotStatus["death_reset_error"] = error;
     } else if (runDeathPending.load()) {
@@ -16669,6 +16744,7 @@ bool ReturnToWaypoint(void* game, UnitAny* player) {
     if (!PrepareWaypointResume(checkpoint, runError)) return false;
     const int failed = runStage.load();
     auto& zone = checkpoint.zone;
+    AbyssTrace("waypoint.return", player, "saved_target=" + std::to_string(zone.level));
     if (!TargetAvailable(player, zone.level) || zoneSlots[zone.level].preset) {
         const auto* table = Tables();
         ArenaLayouts layouts{};
@@ -16684,6 +16760,7 @@ bool ReturnToWaypoint(void* game, UnitAny* player) {
     transfer.expectedEpoch = runEpoch;
     transfer.playerId = player->dwUnitId;
     transfer.zoneJob = zone;
+    AbyssTrace("waypoint.destination", player, "target=" + std::to_string(zone.level));
     const auto configured = ConfigureZone(game, player, transfer);
     if (!configured.value("ok", false)) {
         runError = "waypoint configuration: " + configured.dump(); return false;
@@ -16982,7 +17059,9 @@ bool MoveWaypointCorpses(void* game, UnitAny* player, std::string& error) {
     }
     // Resolve every linked body in this game, including one left behind by
     // an earlier death. Empty PD2 nodes have no equipment to recover.
-    return VisitDeathCorpses(bound, game, player, [&](UnitAny* corpse) {
+    unsigned bodies = 0, moved = 0;
+    const bool ok = VisitDeathCorpses(bound, game, player, [&](UnitAny* corpse) {
+        ++bodies;
         if (!corpse->pInventory->pFirstItem) return true;
         if (!corpse->pPath || !move(corpse->pPath, corpse, room,
                 player->pPath->xPos, player->pPath->yPos) ||
@@ -16990,8 +17069,12 @@ bool MoveWaypointCorpses(void* game, UnitAny* player, std::string& error) {
             error = "waypoint corpse relocation failed";
             return false;
         }
+        ++moved;
         return true;
     }, error);
+    AbyssTrace("waypoint.corpses", player, "linked=" + std::to_string(bodies) +
+        " moved=" + std::to_string(moved) + " ok=" + std::to_string(ok));
+    return ok;
 }
 bool WipeDeathItems(const DeathBindings& bound, void* game, UnitAny* player,
     const DeathPlan& plan, std::string& error) {
@@ -17160,34 +17243,47 @@ bool RecoverSavedCorpse(void* game, UnitAny* player, bool waypoint, bool& recove
 }
 bool SettleWaypointDeath(void* game, UnitAny* player) {
     if (!waypointDepth || !runDeathPending.load()) return false;
-    if (!runDeathHandled.load() || game != runGame.load() || player != runPlayer ||
-        !PortalArea(player, 1) || player->dwMode == PLAYER_MODE_DEATH ||
-        player->dwMode == PLAYER_MODE_DEAD ||
-        !ObservationTelemetry::MatchesContext(runEpoch, game, player)) return true;
+    if (game != runGame.load() || player != runPlayer) {
+        AbyssTrace("waypoint.wait", nullptr, "game or player changed");
+        return true;
+    }
+    const char* wait = !runDeathHandled.load() ? "death save" :
+        !PortalArea(player, 1) ? "town" :
+        player->dwMode == PLAYER_MODE_DEATH || player->dwMode == PLAYER_MODE_DEAD ? "resurrection" :
+        !ObservationTelemetry::MatchesContext(runEpoch, game, player) ? "session" : nullptr;
+    if (wait) {
+        AbyssTrace("waypoint.wait", player, wait);
+        return true;
+    }
     const int failed = runStage.load();
     std::string error;
     // Escape already transferred the player to town. The ordinary forward
     // transfer requires the player to still be standing in the source area.
-    if (!runError.empty()) return true;
+    auto blocked = [&] {
+        AbyssTrace("waypoint.blocked", player, runError);
+        return true;
+    };
+    if (!runError.empty()) return blocked();
     if (!RemoveRunOwnedObjects(game, player, failed).value("ok", false)) {
         runError = "waypoint could not retire failed room objects";
-        return true;
+        return blocked();
     }
     if ((mapPlayerAppliedArea && (mapMonsterGame != game || mapPlayerAppliedArea != failed)) ||
         !RetireDeadDepthMagic(game, player, error)) {
         runError = "waypoint retirement: " + (error.empty() ? "prior area changed" : error);
-        return true;
+        return blocked();
     }
     mapPlayerAppliedArea = 0;
-    if (!ReturnToWaypoint(game, player)) return true;
+    if (!ReturnToWaypoint(game, player)) return blocked();
     if (!MoveWaypointCorpses(game, player, error)) {
         runError = error;
-        return true;
+        return blocked();
     }
     if (failed != runStage.load()) RetireEncounter(game, player, failed);
     runDeathHandled.store(false);
     runDeathPending.store(false);
     runCheckpointDue.store(true);
+    AbyssTrace("waypoint.respawned", player, "from=" + std::to_string(failed));
     return true;
 }
 void HandleRunDeath(bool exiting) {

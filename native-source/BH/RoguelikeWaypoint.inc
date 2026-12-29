@@ -18,7 +18,12 @@ int __fastcall OperateWaypoint(ContainerOperation* op, int operation) {
     if (operation != kWaypointOperate || owner->unitId != waypointObjectId ||
         !ActiveContainer(op, *owner, Pending::ZoneKind::Boss) || !ClearedWaypointBoss(owner->area) ||
         op->player->dwMode == PLAYER_MODE_DEATH || op->player->dwMode == PLAYER_MODE_DEAD ||
-        CharacterState::GetDeathMode(op->player) != CharacterState::DeathMode::Softcore) return 0;
+        CharacterState::GetDeathMode(op->player) != CharacterState::DeathMode::Softcore) {
+        AbyssTrace("waypoint.rejected", nullptr, "area=" + std::to_string(owner->area) +
+            " operation=" + std::to_string(operation) +
+            " current=" + std::to_string(owner->unitId == waypointObjectId));
+        return 0;
+    }
     const int depth = zoneSlots[owner->area].absoluteDepth;
     if (waypointDepth != depth) {
         ActivateWaypoint(depth);
@@ -127,6 +132,7 @@ bool EnsureWaypoint(void* game, UnitAny* player, int level) {
         return false;
     }
     waypointObjectId = id;
+    AbyssTrace("waypoint.placed", player, "object=" + std::to_string(id));
     ChoiceName name{player->dwUnitId, level, runEpoch, {}};
     swprintf_s(name.text, L"\x00ff" L"c5Depth %d\x00ff" L"c0\n\x00ff" L"c3Waypoint\x00ff" L"c0",
         zoneSlots[level].absoluteDepth);
