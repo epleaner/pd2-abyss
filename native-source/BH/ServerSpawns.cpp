@@ -13502,6 +13502,7 @@ bool CommitBlessingPurchase(void* game, UnitAny* player) {
         AbyssTrace("blessing.purchase_failed", player, error);
         return false;
     }
+    pendingPortalSound.store(2378); // S14 paladin_handofgod_cast (Fist of the Heavens).
     if (!SyncReviveOverlay(player)) AbyssTrace("blessing.visual_failed", player);
     AbyssTrace("blessing.purchased", player, "charges=" + std::to_string(reviveCharges.load()));
     return true;
