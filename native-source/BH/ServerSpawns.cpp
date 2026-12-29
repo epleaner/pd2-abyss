@@ -9,6 +9,7 @@
 #include "CombatTelemetry.h"
 #include "RoguelikeAffixes.h"
 #include "RoguelikePortalLabels.h"
+#include "RoguelikeBanes.h"
 #include "RoguelikeProgression.h"
 #include "RoguelikeMonsterScaling.h"
 #include "RoguelikeUber.h"
@@ -25,6 +26,7 @@
 #include "RoguelikeSummitGeometry.h"
 #include "RoguelikeResistance.h"
 #include "RoguelikeDepthMagic.h"
+#include <limits>
 #include <fstream>
 #include <array>
 #include <detours.h>
@@ -222,7 +224,13 @@ ObservedHireNames observedHireNames; // Guarded by mutex; never trust a caller's
 std::map<int, std::string> selectedTriggerEpochBySource;
 std::array<int, 255> runRouteNext{};
 std::array<int, 255> runRouteParent{};
+using RoguelikeBanes::BaneGear;
+using RoguelikeBanes::BaneMemory;
+using RoguelikeBanes::BaneSelection;
+std::vector<BaneMemory> banePool;
+void LoadBaneHistory(CharacterState::DeathMode mode);
 struct RunResumeState {
+    BaneSelection banes;
     int blessings = 0;
     bool blessingClaimed = false;
     json previousRoom;
@@ -349,8 +357,17 @@ struct ZoneSlot {
     bool recycledCombat = false;
     std::string recycleError;
     unsigned pendingCensuses = 0;
+    BaneSelection banes;
+    std::array<DWORD, 3> baneIds{}, baneClasses{};
+    std::string baneError;
 };
 std::array<ZoneSlot, 255> zoneSlots{};
+bool IsBaneActor(const ZoneSlot& zone, const UnitAny* unit) {
+    for (unsigned i = 0; i < zone.banes.count; ++i)
+        if (zone.baneIds[i] && zone.baneIds[i] == unit->dwUnitId &&
+            zone.baneClasses[i] == unit->dwTxtFileNo) return true;
+    return false;
+}
 // Client and server cast on different threads. Publish GUIDs, never unit pointers.
 std::array<std::array<std::atomic<DWORD>, 4>, 255> treasureTowerGuids{};
 std::array<DWORD, 4> TreasureTowerIds(unsigned level);
@@ -415,6 +432,9 @@ bool CanClaimBlessing() {
 std::atomic<bool> blessingReady{false};
 json previousRoom;
 bool blessingReturn = false;
+bool Readable(const void* address, size_t size);
+#include "RoguelikeBaneDisplay.inc"
+#include "RoguelikeBaneVisits.inc"
 bool HasDeathCheckpoint() { return waypointDepth || blessingReady.load(); }
 void ResetBlessings() {
     blessingClaimed.store(false);
@@ -851,7 +871,9 @@ constexpr DWORD kMalusClass = 108;
 bool AttachMalusOperator(BYTE* server);
 bool AttachTreasureTowerCasts(BYTE* server, BYTE* client);
 wchar_t* __cdecl NamedChoice(UnitAny* unit) {
-    if (!unit || !Readable(unit, sizeof(UnitAny)) || unit->dwType != UNIT_OBJECT ||
+    if (!unit || !Readable(unit, sizeof(UnitAny))) return nullptr;
+    if (unit->dwType == UNIT_MONSTER) return BaneName(unit->dwUnitId);
+    if (unit->dwType != UNIT_OBJECT ||
         (unit->dwTxtFileNo != 60 && unit->dwTxtFileNo != 193 &&
          unit->dwTxtFileNo != kImbueAltarClass && unit->dwTxtFileNo != kMalusClass &&
          !IsWaypointClass(unit->dwTxtFileNo))) return nullptr;
@@ -2408,6 +2430,13 @@ bool InstallChoiceNames(std::string& error) {
     waypointDraw = client + 0xC11D2;
     originalHoverCall = hover;
     hoverAfterCall = hover + sizeof(call);
+    originalBaneBar = BaneBarSite();
+    const BYTE overlayDraw[] = {0x8d,0x44,0x24,0x3c,0x50,0xe8,0x4e,0x1f,0xfa,0xff};
+    if (!Readable(client + 0x6B13E, sizeof(overlayDraw)) ||
+        memcmp(client + 0x6B13E, overlayDraw, sizeof(overlayDraw))) {
+        error = "unrecognized S14 overlay renderer"; return false;
+    }
+    originalBaneAura = client + 0x6B143;
     originalUnitName = getter;
     if (DetourTransactionBegin() != NO_ERROR) {
         error = "cannot begin client name detour"; return false;
@@ -2442,6 +2471,8 @@ bool InstallChoiceNames(std::string& error) {
     CloseHandle(snapshot);
     if (!ok || endError != ERROR_NO_MORE_FILES ||
         DetourAttach(&originalUnitName, reinterpret_cast<void*>(UnitNameHook)) != NO_ERROR ||
+        (originalBaneBar && DetourAttach(&originalBaneBar, reinterpret_cast<void*>(BaneBarName)) != NO_ERROR) ||
+        DetourAttach(&originalBaneAura, reinterpret_cast<void*>(BaneAuraDraw)) != NO_ERROR ||
         DetourAttach(&originalNpcActions, reinterpret_cast<void*>(NpcActionsHook)) != NO_ERROR ||
         DetourAttach(&originalMarketCaption, reinterpret_cast<void*>(MarketCaptionHook)) != NO_ERROR ||
         DetourAttach(reinterpret_cast<void**>(&originalMapAreaCheck),
@@ -2658,7 +2689,7 @@ struct GroundItemResult {
 };
 GroundItemResult CreateGroundItem(void* game, UnitAny* player, const Pending& request,
     UnitAny* dropper, bool forceSockets, DWORD socketSeed, bool identify,
-    int quantityOverride = 0) {
+    int quantityOverride = 0, bool forceEthereal = false) {
     if (!request.expectedEpoch.empty() &&
         !ObservationTelemetry::MatchesContext(request.expectedEpoch, game, player))
         return {nullptr, "session epoch changed", 0, 0, true};
@@ -2720,6 +2751,11 @@ GroundItemResult CreateGroundItem(void* game, UnitAny* player, const Pending& re
     drop.seed = forceSockets ? socketSeed : request.seed;
     drop.itemSeed = forceSockets ? socketSeed : request.seed;
     drop.generationFlags = RoguelikeLoot::DropGenerationFlags(forceSockets);
+    if (forceEthereal) {
+        constexpr DWORD alwaysEthereal = 0x04;
+        drop.generationFlags = (drop.generationFlags & ~RoguelikeLoot::kDropFlagNeverEthereal) |
+            alwaysEthereal;
+    }
     if (request.quality == 4 || request.quality == 6) {
         D2MagicAffixDataTbl* affixes = D2COMMON_10492_DATATBLS_GetMagicAffixDataTables();
         if (!affixes || !affixes->pMagicAffixTxt || !affixes->pMagicPrefix || !affixes->pMagicSuffix)
@@ -4046,6 +4082,7 @@ UnitAny* RollNaturalDrop(void* game, Drop* drop, int flags, const ItemsTxt* base
     if (!monsterDrop || zoneSlots[area].kind == Pending::ZoneKind::EvilUrns)
         return originalNaturalDrop(game, drop, flags);
     if (area == 20 && runRootLevel == 20) return nullptr;
+    if (IsBaneActor(zoneSlots[area], drop->unit)) return nullptr;
     if (zoneSlots[area].replayCombat || SuppressKillReward(area, drop->unit)) return nullptr;
     // The engine rolls a second treasure class independently of OnNaturalKill.
     // Never let it bypass the focus, rune weights or scripted trophy selector.
@@ -4479,6 +4516,7 @@ json DropRunReward(void* game, UnitAny* player, int itemLevel, int playerLevel,
     }
     return result;
 }
+#include "RoguelikeBaneRewards.inc"
 void ReportCorruptionTest(void* game, UnitAny* player) {
     if (!game || !player || player->dwType != UNIT_PLAYER) return;
     const int playerLevel = MarketCharacterLevel();
@@ -5418,6 +5456,9 @@ json InspectLevels(void* game, UnitAny* player, const Pending& request) {
                 json(runBossUnit[source]) : json(nullptr)},
             {"boss_formation", source < 255 ? zoneSlots[source].bossFormation.Extras() : 0},
             {"boss_unit_ids", source < 255 ? json(runBossDefeats[source].ids) : json(nullptr)},
+            {"bane_unit_ids", source < 255 ? json(zoneSlots[source].baneIds) : json(nullptr)},
+            {"bane_classes", source < 255 ? json(zoneSlots[source].baneClasses) : json(nullptr)},
+            {"bane_error", source < 255 ? zoneSlots[source].baneError : std::string{}},
             {"boss_defeated_mask", source < 255 ? runBossDefeats[source].defeated : 0u},
             {"boss_rewards_paid", source < 255 && zoneSlots[source].bossRewardsPaid},
             {"boss_rewards", source < 255 ? zoneSlots[source].bossRewards : json(nullptr)},
@@ -8910,6 +8951,12 @@ bool FormatChoiceName(wchar_t (&text)[2048], const wchar_t* monsterName,
     }
     if (!townEntry && (zone.kind == Pending::ZoneKind::Monster || BossZone(zone.kind)))
         request.immunities = PortalImmunities(table, zone);
+    if (townEntry) {
+        request.haunted = RoguelikeBanes::Count(banePool, 1, 1);
+    } else if (BaneCombat(zone.kind)) {
+        request.haunted = BaneCount(zone.absoluteDepth);
+        request.extraEnemies += request.haunted;
+    }
     request.monsterName = displayName;
     return RoguelikePortalLabels::Format(request, text, 2048);
 }
@@ -9247,9 +9294,11 @@ json CreateTrigger(void* game, UnitAny* player, const Pending& request,
     } else if (!FindPortalTile(room, player, x, y))
         return reject("entrance.trigger.tile", "no safe unoccupied trigger tile");
     ChoiceName name{request.playerId, request.triggerSource, request.expectedEpoch, {}};
+    if (request.townEntry) LoadBaneHistory(CharacterState::GetDeathMode(player));
     if (request.resumeRun && request.resumeSnapshot) {
         RoguelikePortalLabels::Request resumeLabel;
         resumeLabel.kind = RoguelikePortalLabels::Kind::Resume;
+        resumeLabel.haunted = request.resumeSnapshot->banes.count;
         if (!RoguelikePortalLabels::Format(resumeLabel, name.text, 2048))
             return reject("entrance.trigger.resume_label", "resume label could not be rendered");
     } else if (!FormatChoiceName(name.text, monsterName, roll,
@@ -9911,6 +9960,7 @@ json DegradeEncounter(int level, json result) {
     return result;
 }
 
+#include "RoguelikeBanePlacement.inc"
 json CompleteStarterEncounter(void* game, UnitAny* player) {
     if (runCleared[20] || !runPopulationReady[20] ||
         !PortalArea(player, 20) || runEncounters[20])
@@ -9929,6 +9979,8 @@ json CompleteStarterEncounter(void* game, UnitAny* player) {
     json result = EnsureArenaEncounter(game, player, 20,
         table->pLevelsTxt[20].wMon[0], table->pLevelsTxt[20].wMonLvl[0], 1);
     if (!result.value("ok", false)) return DegradeEncounter(20, std::move(result));
+    runEncounters[20] = kEncounterBuilding;
+    PlaceBanes(game, player, 20, result);
     runEncounters[20] = result.value("status", "") == "natural_population" ? 1 : 2;
     // A disappearing victim can lose its room before the death callback.
     // Poll only after witnessing a live population or a successful spawn.
@@ -10974,8 +11026,10 @@ json CompleteArenaEncounter(void* game, UnitAny* player, int level) {
         runEncounters[level] = kEncounterBuilding;
         if (UberArena(level)) {
             StartUberArena(game, player, level, zone);
+            json result = {{"ok", true}, {"status", "stock_uber_arena"}};
+            PlaceBanes(game, player, level, result);
             runEncounters[level] = 2;
-            return {{"ok", true}, {"status", "stock_uber_arena"}};
+            return result;
         }
         json boss = SpawnBossEncounter(game, player, level, zone);
         if (!runPopulationReady[level]) return boss;
@@ -10984,6 +11038,7 @@ json CompleteArenaEncounter(void* game, UnitAny* player, int level) {
                 runError = boss.value("error", std::string("boss formation spawn uncertain"));
             return DegradeEncounter(level, std::move(boss));
         }
+        PlaceBanes(game, player, level, boss);
         runEncounters[level] = 2;
         return boss;
     }
@@ -11028,6 +11083,7 @@ json CompleteArenaEncounter(void* game, UnitAny* player, int level) {
     const unsigned knownPopulation = result.value("living_hostiles", 0u);
     if (!InitializeZoneLoot(game, player, level, zone, knownPopulation, extra))
         return DegradeEncounter(level, Failure("final monster population unavailable for loot"));
+    PlaceBanes(game, player, level, result);
     runEncounters[level] = result.value("status", "") == "natural_population" ? 1 : 2;
     // Only arm after certifying a populated pack. A disappearing monster can
     // lose its room before the post-kill listener can identify its arena.
@@ -11035,7 +11091,9 @@ json CompleteArenaEncounter(void* game, UnitAny* player, int level) {
     return result;
 }
 json ArmRun(void* game, UnitAny* player, const Pending& request);
+void ResetBaneCapture();
 void CancelTownArm() {
+    ClearBaneLabels();
     depthSnapshot.store({}, std::memory_order_release);
     CombatTelemetry::StopRoguelikeKills();
     if (!ClearRunAuraSkill(runGame.load(std::memory_order_acquire), runPlayer)) {
@@ -11048,6 +11106,7 @@ void CancelTownArm() {
     ClearStarterQuotes();
     marketSaleLimit.store(0, std::memory_order_release);
     runGame.store(nullptr, std::memory_order_release);
+    ResetBaneCapture();
     runStarterSettled.store(false, std::memory_order_release);
     runBossKillWitness.store(false, std::memory_order_release);
     runClearRetry.store(false, std::memory_order_release);
@@ -11950,6 +12009,7 @@ int __fastcall ClickHook(void* game, UnitAny* player, BYTE* packet, int size) {
                     runChoicePlacementPending.store(false, std::memory_order_release);
                     if (choice->townEntry)
                         runStage.store(source, std::memory_order_release);
+                    BeginBaneVisit(source, destination);
                     runArrivalLevel = destination;
                     transit = WarpToFreshLevel(game, player, destination);
                     if (choice->townEntry)
@@ -12309,6 +12369,8 @@ json ArmRun(void* game, UnitAny* player, const Pending& request) {
         }
         retired = result["removed"];
     }
+    ResetBaneCapture();
+    if (!request.townEntry) LoadBaneHistory(CharacterState::GetDeathMode(player));
     depthSession.BeginRun(depthMagic, depthMagicActive);
     runActiveSerial = activeSerial;
     runCharacterName = std::move(characterName);
@@ -12380,6 +12442,7 @@ json ArmRun(void* game, UnitAny* player, const Pending& request) {
     runChestUniqueIds.fill({});
     runChestUniqueCounts.fill(0);
     runError.clear();
+    if (!request.townEntry) BeginBaneVisit(1, rootLevel);
     runGame.store(game, std::memory_order_release);
     return {{"ok", true}, {"status", "armed"}, {"request_id", request.id},
         {"source", "offline_server"},
@@ -12487,6 +12550,7 @@ void EntranceOnce(EntranceGate gate, const char* event) {
     if (!(entranceGates.load() & bit) && !(entranceGates.fetch_or(bit) & bit))
         WriteAbyssDetail(event);
 }
+#include "RoguelikeBaneCapture.inc"
 bool RunSnapshotPath(const std::string& character, std::string& path) {
     std::string directory;
     if (character.empty() || !GameDirectory(directory)) return false;
@@ -13273,6 +13337,9 @@ bool ParseRunSnapshot(const json& snapshot, UnitAny* player,
     if (active != 20 && !relocate(resume.zone)) return false;
     for (auto& offer : resume.offers) if (!relocate(offer)) return false;
     resume.rootLevel = active == 20 ? 20 : resume.zone.level;
+    if (!ReadBaneVisit(snapshot, active == 20 ? 1 : resume.zone.absoluteDepth, resume.banes)) {
+        error = "invalid saved haunted encounter"; return false;
+    }
     resume.starterSettled = snapshot["starter_settled"].get<bool>();
     if (snapshot.contains("waypoint")) {
         RunResumeState checkpoint;
@@ -13539,6 +13606,7 @@ bool SaveRunSnapshot(void* game, UnitAny* player, std::string& error, bool liveS
         {"active_level", to}, {"root_cleared", runCleared[to]},
         {"starter_settled", runStarterSettled.load(std::memory_order_acquire)},
         {"set_pieces", SavedSetPieces()}, {"edges", json::array()}};
+    SaveBaneVisit(snapshot, zoneSlots[to].banes);
     if (waypointDepth) {
         if (to != 20 && zoneSlots[to].waypointBoss &&
             zoneSlots[to].absoluteDepth == waypointDepth && (runCleared[to] || waypointZone.is_null())) {
@@ -13895,6 +13963,7 @@ json BeginRunResume(void* game, UnitAny* player, const Pending& entry,
     runChestSettled[rootLevel] = runResume.chestSettled;
     runChestUniqueIds[rootLevel] = runResume.chestUniqueIds;
     runChestUniqueCounts[rootLevel] = runResume.chestUniqueCount;
+    BeginBaneVisit(1, rootLevel, &runResume.banes, settled);
     runArrivalLevel = rootLevel;
     const json warp = WarpToFreshLevel(game, player, rootLevel);
     const bool accepted = warp.value("ok", false) ||
@@ -14315,6 +14384,7 @@ void SettleRunAfterArrival(void* game, UnitAny* player) {
             if (BossZone(zoneSlots[level].kind) && runError.empty() &&
                 runEncounters[level] == 2 && !runCleared[level]) {
                 RecoverBossDeaths(game, level);
+                RecoverBaneDeaths(game, level);
             }
             if (zoneSlots[level].kind == Pending::ZoneKind::TreasureFallen && runEncounters[level] == 2) {
                 TickTreasureFallen(game, player, level);
@@ -14632,6 +14702,7 @@ int __fastcall ChatHook(void* game, UnitAny* player, BYTE* packet, int size) {
         return 0;
     }
     if (command == "run depth") {
+        ObserveBanePlayer(game, player, false);
         std::string error;
         if (reviveCharges.load() && !runDeathPending.load() && !SyncReviveOverlay(player))
             AbyssTrace("blessing.visual_failed", player);
@@ -16180,7 +16251,8 @@ void ScaleRoguelikeDamage(void* game, UnitAny* attacker, UnitAny* defender,
         nativeLevel = source.nativeLevel;
         break;
     }
-    const auto uber = RoguelikeUber::ForMonster(UberRoot(game, level), owner->dwTxtFileNo);
+    const auto uber = RoguelikeUber::ForMonster(
+        IsBaneActor(zoneSlots[level], owner) ? -1 : UberRoot(game, level), owner->dwTxtFileNo);
     const bool twin = RoguelikeInvaders::IsHero(owner->dwTxtFileNo);
     const bool invader = twin || RoguelikeInvaders::CompanyFor(owner->dwTxtFileNo);
     if (!nativeLevel && depth <= 99 && !uber.damageBP && !invader) return;
@@ -16369,7 +16441,7 @@ bool RecordBossDefeat(void* game, UnitAny* defender, int level) {
     const unsigned previous = defeats.defeated;
     defeats.Record(defender->dwUnitId);
     auto& sourceZone = zoneSlots[level];
-    if (sourceZone.waypointBoss && previous != defeats.defeated &&
+    if (sourceZone.waypointBoss && !sourceZone.banes.count && previous != defeats.defeated &&
         defeats.Complete(sourceZone.bossFormation))
         ActivateWaypoint(level);
     if (previous != defeats.defeated && !sourceZone.replayCombat && runEncounters[level] == 2) {
@@ -16414,6 +16486,13 @@ bool AllowKillLoot(void* game, UnitAny* defender, int level) {
     return false;
 }
 
+void TrackBaneHit(BaneDamageFn damageFn, UnitAny* player, void* game, UnitAny* attacker,
+    int missile, void* damage) {
+    CaptureBaneHit(damageFn, player, game, attacker, missile, damage);
+}
+void BeforeBaneKill(void* game, UnitAny* player) {
+    ObserveBanePlayer(game, player, true);
+}
 bool ProtectWaypointDeath(void* game, UnitAny* player) {
     return HasDeathCheckpoint() && game && game == runGame.load() && player == runPlayer &&
         player->dwMode != PLAYER_MODE_DEATH && player->dwMode != PLAYER_MODE_DEAD &&
@@ -16434,6 +16513,7 @@ void OnNaturalKill(void* game, UnitAny* defender) {
     if (game && game == runGame.load() && defender && defender == runPlayer &&
         defender->dwType == UNIT_PLAYER &&
         (defender->dwMode == PLAYER_MODE_DEATH || defender->dwMode == PLAYER_MODE_DEAD)) {
+        ConfirmBaneDeath(game, defender);
         if (CharacterState::GetDeathMode(defender) == CharacterState::DeathMode::Softcore)
             runDeathPending.store(true, std::memory_order_release);
         AbyssTrace("kill", defender);
@@ -16473,6 +16553,10 @@ void OnNaturalKill(void* game, UnitAny* defender) {
         TryCompleteClear(game, level);
         return;
     }
+    if (ClaimBaneDeath(game, defender, level)) {
+        TryCompleteClear(game, level);
+        return;
+    }
     if (ExtraBossCount(zoneSlots[level].affixes) && !runBossUnit[level]) return;
     if (UberArena(level) && !RegisterUberDeath(level, defender)) {
         TryCompleteClear(game, level);
@@ -16509,6 +16593,12 @@ void OnNaturalKill(void* game, UnitAny* defender) {
         sgptDataTable* table = Tables();
         if (!table || !table->pLevelsTxt || table->dwLevelsRecs <= 20 ||
             defender->dwTxtFileNo != table->pLevelsTxt[20].wMon[0]) {
+            // A Bane can produce native summons. They count for the clear,
+            // never for the starter identity or rewards.
+            if (zoneSlots[20].banes.count && table && table->pLevelsTxt && table->dwLevelsRecs > 20) {
+                TryCompleteClear(game, level);
+                return;
+            }
             runError = "starter zombie identity changed at death";
             return;
         }
@@ -16692,6 +16782,10 @@ void TryCompleteClear(void* game, int level, UnitAny* starter) {
         std::memory_order_release);
     if (clear != ServerMonsters::RoomClearState::Clear) return;
     remainingMonstersChat.store(0, std::memory_order_release);
+    RecoverBaneDeaths(game, level);
+    if (!degraded && zoneSlots[level].waypointBoss && zoneSlots[level].banes.count)
+        ActivateWaypoint(level);
+    if (!runError.empty()) return;
     if (!degraded && level == 20 && runRootLevel == 20 && !AwardStarterLoot(game, starter)) return;
     if (level != 20 && !UberTristramArena(level) &&
         !AwardFocusedClearLoot(game, runPlayer, level)) return;
@@ -17022,10 +17116,34 @@ void SyncHoveredResistances() {
         setNativeItemStat(unit, stat, base + sample.values[i] - current, 0);
     }
 }
+void DrawBaneDetails() {
+    if (!haveBaneLabels.load()) return;
+    auto* unit = D2CLIENT_GetSelectedUnit();
+    if (!unit || unit->dwType != UNIT_MONSTER || !unit->pMonsterData || !unit->pMonsterData->pMonStatsTxt) return;
+    wchar_t detail[48]{};
+    {
+        std::lock_guard<std::mutex> guard(baneLabelMutex);
+        for (const auto& label : baneLabels)
+            if (label.id && label.id == unit->dwUnitId) { wcscpy_s(detail, label.detail); break; }
+    }
+    if (!detail[0]) return;
+    const auto& flags = unit->pMonsterData->pMonStatsTxt->dwFlags;
+    int baseline = 52;
+    if (flags.blUndead || flags.bhUndead || flags.bDemon) baseline += 13;
+    for (int stat : hoverStats) {
+        if (static_cast<int>(D2COMMON_GetUnitStat(unit, stat, 0)) >= 100) { baseline += 13; break; }
+    }
+    const DWORD font = D2WIN_SetTextSize(6);
+    DWORD width = 0, file = 0;
+    D2WIN_GetTextWidthFileNo(detail, &width, &file);
+    D2WIN_DrawText(detail, (int(*p_D2CLIENT_ScreenSizeX) - int(width)) / 2, baseline, Grey, 0);
+    D2WIN_SetTextSize(font);
+}
 void DrawBuffTimers(const std::string& directory) {
     if (!runGame.load() || !D2GFX_DrawRectangle || D2CLIENT_GetUIState(UI_HELP_MENU)) return;
     UnitAny* player = D2CLIENT_GetPlayerUnit();
     if (!player || player->dwMode == PLAYER_MODE_DEAD || player->dwMode == PLAYER_MODE_DEATH) return;
+    DrawBaneDetails();
     static ULONGLONG nextSample = 0;
     const auto now = GetTickCount64();
     if (now >= nextSample) {
@@ -17192,6 +17310,7 @@ void ResetAreaUsage(bool leavingGame) {
         if (level == 20 || zoneSlots[level].reusable) runUsedAreas[level] = false;
 }
 void RestoreRoguelikeZones(bool saveSnapshot) {
+    ClearBaneLabels();
     RoguelikeImbuePanel::Invalidate();
     showBuffTimers.store(false);
     {
@@ -17276,6 +17395,7 @@ void RestoreRoguelikeZones(bool saveSnapshot) {
     if (!saveSnapshot && runPlayer && reviveCharges.exchange(0))
         SyncReviveOverlay(runPlayer);
     runGame.store(nullptr, std::memory_order_release);
+    ResetBaneCapture();
     runDeathPending.store(false);
     remainingMonstersChat.store(0, std::memory_order_release);
     runDeathHandled.store(false, std::memory_order_release);
@@ -17419,6 +17539,7 @@ bool ReturnToWaypoint(void* game, UnitAny* player) {
         runError = "waypoint configuration: " + configured.dump(); return false;
     }
     const int level = zone.level;
+    BeginBaneVisit(1, level, &checkpoint.banes, true);
     runArrivalLevel = level;
     runCleared[level] = runPopulationReady[level] = true;
     runWholePopulationReady[level].store(true);
@@ -17933,6 +18054,8 @@ bool SettleWaypointDeath(void* game, UnitAny* player) {
         return blocked();
     }
     mapPlayerAppliedArea = 0;
+    // Publish the new death to server-side selection, including blessings.
+    LoadBaneHistory(CharacterState::DeathMode::Softcore);
     if (!ReturnToWaypoint(game, player)) return blocked();
     if (!MoveWaypointCorpses(game, player, error)) {
         runError = error;
@@ -17952,6 +18075,7 @@ bool SettleWaypointDeath(void* game, UnitAny* player) {
     runDeathHandled.store(false);
     runDeathPending.store(false);
     runCheckpointDue.store(true);
+    ResetBaneCapture();
     AbyssTrace("waypoint.respawned", player, "from=" + std::to_string(failed));
     return true;
 }
@@ -18022,6 +18146,7 @@ void HandleRunDeath(bool exiting) {
     }
     depthSnapshot.store({}, std::memory_order_release);
     if (runDeathHandled.load(std::memory_order_acquire)) return;
+    ConfirmBaneDeath(game, player);
     AbyssTelemetry::Outcome(AbyssTelemetry::Death);
     const auto mode = CharacterState::GetDeathMode(player);
     if (mode == CharacterState::DeathMode::Hardcore) {

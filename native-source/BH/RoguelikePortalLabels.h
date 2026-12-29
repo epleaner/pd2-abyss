@@ -38,6 +38,7 @@ struct Request {
     bool twin = false;
     const wchar_t* company = nullptr;
     const wchar_t* reinforcement = nullptr;
+    unsigned haunted = 0;
 };
 
 struct StatEffect {
@@ -358,9 +359,7 @@ inline bool Format(const Request& request, wchar_t* output,
     case Kind::EvilUrns:
         return AppendColoredLabel(output, capacity, length, L'1', L"Evil Urns") || fail();
     case Kind::TownEntry:
-        return AppendColoredLabel(output, capacity, length, L'1', L"Enter the Abyss") || fail();
     case Kind::Resume:
-        return AppendColoredLabel(output, capacity, length, L'1', L"Return to the Abyss") || fail();
     case Kind::Monster:
     case Kind::Boss:
         break;
@@ -368,11 +367,20 @@ inline bool Format(const Request& request, wchar_t* output,
         return fail();
     }
 
+    // The client renders newline-separated object-label lines bottom-to-top.
+    if (request.haunted) {
+        constexpr const wchar_t* labels[] = {L"Haunted", L"Haunted (2)", L"Haunted (3)"};
+        if (request.haunted > 3 ||
+            !AppendColoredLabel(output, capacity, length, L'1', labels[request.haunted - 1]) ||
+            !AppendChar(output, capacity, length, L'\n')) return fail();
+    }
+    if (request.kind == Kind::TownEntry || request.kind == Kind::Resume)
+        return AppendColoredLabel(output, capacity, length, L'1',
+            request.kind == Kind::TownEntry ? L"Enter the Abyss" : L"Return to the Abyss") || fail();
     const wchar_t monsterColor = request.uber ? L';' : request.kind == Kind::Boss ? L'4' :
         QualityColor(request.quality);
     if (!monsterColor) return fail();
 
-    // The client renders newline-separated object-label lines bottom-to-top.
     if (request.kind == Kind::Boss && request.waypoint &&
         (!AppendColoredLabel(output, capacity, length, L'3', L"Waypoint") ||
          !AppendChar(output, capacity, length, L'\n'))) return fail();

@@ -74,7 +74,9 @@ void __stdcall RunHitHook(UnitAny* defender, void* game, UnitAny* attacker,
     for (auto* prior = hit.prior; prior; prior = prior->prior)
         if (prior->damage == damage) { scale = nullptr; break; }
     if (scale && damage) scale(game, attacker, defender, missile, damage);
-    originalRunHit(defender, game, attacker, missile, damage);
+    if (scale && defender && defender->dwType == UNIT_PLAYER)
+        ServerSpawns::TrackBaneHit(originalRunHit, defender, game, attacker, missile, damage);
+    else originalRunHit(defender, game, attacker, missile, damage);
     currentHit = hit.prior;
 }
 
@@ -390,6 +392,8 @@ void __fastcall KillHook(void* game, UnitAny* defender, UnitAny* attacker, int p
         ServerSpawns::ProtectWaypointDeath(game, defender);
     const int xp = protect ? D2COMMON_GetBaseStatSigned(defender, STAT_EXP, 0) : 0;
     const int bank = protect ? D2COMMON_GetBaseStatSigned(defender, STAT_GOLDBANK, 0) : 0;
+    if (listener && defender && defender->dwType == UNIT_PLAYER)
+        ServerSpawns::BeforeBaneKill(game, defender);
     Key target = record ? Identify(defender) : Missing();
     Key source = record ? Identify(attacker) : Missing();
     DWORD before = record ? defender->dwMode : 0;

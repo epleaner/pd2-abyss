@@ -41,6 +41,7 @@ struct Request {
     bool fortifiedPack = false;
     struct PlannedSpawn { int x, y; UnitAny* unit = nullptr; };
     PlannedSpawn* planned = nullptr;
+    bool bane = false; // Independent of an Uber event's summoned adds.
 };
 bool Parse(const nlohmann::json& args, Operation operation, Request& output, std::string& error);
 nlohmann::json AttributeSchema();
@@ -49,6 +50,8 @@ nlohmann::json Execute(void* game, UnitAny* serverPlayer, const Request& request
 nlohmann::json ObserveSnapshot(void* game, UnitAny* serverPlayer, const Request& request,
     bool includeRuntimeIdentity);
 nlohmann::json NaturalCounters();
+nlohmann::json SpawnBane(void* game, UnitAny* player, int level, int monsterLevel, int classId,
+    const POINT* placed, unsigned count, bool swept);
 bool BeginArrival(void* game, UnitAny* player, Room1* destination, int x, int y,
     bool combat, std::string& error);
 bool LateMonstersPending();

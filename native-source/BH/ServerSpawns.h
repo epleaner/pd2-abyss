@@ -16,6 +16,10 @@ namespace ServerSpawns {
     nlohmann::json RunSnapshotStatus();
     nlohmann::json ArmRoguelikeRun(const nlohmann::json& args);
     nlohmann::json StartRoguelikeRun(const nlohmann::json& args);
+    using BaneDamageFn = void (__stdcall*)(UnitAny*, void*, UnitAny*, int, void*);
+    void TrackBaneHit(BaneDamageFn damageFn, UnitAny* player, void* game, UnitAny* attacker,
+        int missile, void* damage);
+    void BeforeBaneKill(void* game, UnitAny* player);
     bool ProtectWaypointDeath(void* game, UnitAny* player);
     void PreserveWaypointStats(UnitAny* player, int xp, int bank);
     void OnNaturalKill(void* game, UnitAny* defender);

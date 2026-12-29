@@ -346,6 +346,7 @@ bool WssFindRandomizer(const WssCubeMainTable& cube,
         rowIndex = index;
         return true;
     }
+    rowIndex = cube.total; // Distinguish ineligible bases from unreadable or malformed rows.
     error = "loaded S14 CubeMain has no matching WSS corruptnum randomizer";
     return false;
 }
@@ -530,6 +531,59 @@ bool ApplyWssOutput(void* game, UnitAny* item, WssCorruptionOutput& output,
     return true;
 }
 
+// Unlike premium drops, a memory consumes the entire native randomizer range.
+// The first matching threshold wins, including usetype,rar (no properties).
+bool RollBaneWss(void* game, UnitAny* item, const D2ItemDataTbl* bases,
+    const sgptDataTable* records, std::minstd_rand& random, bool& replace,
+    std::string& error) {
+    replace = false;
+    const int shard = WssBaseId(bases);
+    if (shard < 0 || !WssPropertiesTableValid(records)) {
+        error = "Bane WSS ingredient or properties unavailable";
+        return false;
+    }
+    WssCubeMainTable cube;
+    if (!WssLoadCubeMainTable(cube, error)) return false;
+    unsigned index = 0;
+    int first = 0, last = 0;
+    if (!WssFindRandomizer(cube, records, bases, item, shard, index, first, last, error)) {
+        if (index != cube.total) return false;
+        error.clear();
+        return true;
+    }
+    const int roll = std::uniform_int_distribution<int>(first, last)(random);
+    for (DWORD i = 0; i < cube.total; ++i) {
+        const CubeMainTxt* row = nullptr;
+        if (!WssCubeMainRow(cube, i, row, error)) return false;
+        if (!row->bEnabled || row->bOp != 16 || row->dwParam != STAT_CORRUPTOR ||
+            row->dwValue < static_cast<DWORD>(roll) ||
+            !WssRecipeInputsMatch(*row, item, shard, bases, records)) continue;
+        constexpr BYTE useType = 255;
+        const auto& result = row->OutputItem[0];
+        if (result.Type == useType && result.nQuality == 6 && result.ILvl == 100 &&
+            !row->OutputItem[1].Type && !row->OutputItem[2].Type) {
+            replace = true;
+            return true;
+        }
+        WssCorruptionOutput output;
+        if (!WssOutputIsCorruption(*row, records, output)) {
+            error = "unsupported Bane WSS outcome";
+            return false;
+        }
+        if (!ApplyWssOutput(game, item, output, error)) return false;
+        if (D2COMMON_GetUnitStat(item, STAT_CORRUPTED, 0) != output.marker ||
+            D2COMMON_GetUnitStat(item, STAT_CORRUPTOR, 0) != output.corruptor ||
+            (output.marker == 32 && bases->pItemsTxt[item->dwTxtFileNo].bgemsockets &&
+                (!(item->pItemData->dwFlags & ITEM_HASSOCKETS) ||
+                    !D2COMMON_GetUnitStat(item, STAT_SOCKETS, 0)))) {
+            error = "Bane WSS output not retained";
+            return false;
+        }
+        return true;
+    }
+    error = "Bane WSS roll outside matching thresholds";
+    return false;
+}
 bool ApplyWssCorruption(void* game, UnitAny* item, DWORD seed,
     WssCorruptionSelection& selected, std::string& error) {
     return WssSelectCorruption(item, seed, selected, error) &&
