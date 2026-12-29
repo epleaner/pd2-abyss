@@ -224,6 +224,7 @@ std::array<int, 255> runRouteNext{};
 std::array<int, 255> runRouteParent{};
 struct RunResumeState {
     int blessings = 0;
+    bool blessingClaimed = false;
     json previousRoom;
     bool blessingReturn = false;
     bool blessingPending = false;
@@ -404,6 +405,11 @@ std::atomic<int> runStage{0};
 int waypointDepth = 0;
 json waypointZone;
 std::atomic<unsigned> reviveCharges{0};
+// Only the active encounter can grant a blessing. Arena IDs are recycled.
+std::atomic<bool> blessingClaimed{false};
+bool CanClaimBlessing() {
+    return !blessingClaimed.load() && reviveCharges.load() < 3;
+}
 // Published only after a committed portal transfer. A pending death keeps
 // the destination available even when it spent the last charge.
 std::atomic<bool> blessingReady{false};
@@ -411,6 +417,7 @@ json previousRoom;
 bool blessingReturn = false;
 bool HasDeathCheckpoint() { return waypointDepth || blessingReady.load(); }
 void ResetBlessings() {
+    blessingClaimed.store(false);
     blessingReady.store(false);
     reviveCharges.store(0);
     previousRoom = nullptr;
@@ -1641,7 +1648,7 @@ DWORD BlessingMenuNpc() {
 DWORD blessingMenuOffer = 0;
 DWORD OpenBlessingOffer() {
     const DWORD npc = BlessingMenuNpc();
-    blessingMenuOffer = reviveCharges.load() < 3 ? npc : 0;
+    blessingMenuOffer = CanClaimBlessing() ? npc : 0;
     return npc;
 }
 int __cdecl SelectBlessing() {
@@ -1649,7 +1656,7 @@ int __cdecl SelectBlessing() {
     if (!id) return 1;
     blessingMenuOffer = 0;
     DWORD empty = 0;
-    if (reviveCharges.load() < 3 && id == BlessingMenuNpc() && pendingBlessingNpc.compare_exchange_strong(empty, id)) {
+    if (CanClaimBlessing() && id == BlessingMenuNpc() && pendingBlessingNpc.compare_exchange_strong(empty, id)) {
         // Send before stock Cancel ends the server interaction.
         BYTE packet[16] = {0x15, 1, 0};
         memcpy(packet + 3, "run bless", 9);
@@ -1657,7 +1664,7 @@ int __cdecl SelectBlessing() {
     }
     return closeNpcMenu();
 }
-const wchar_t blessingLabel[] = L"Tyrael's Blessing \u2014 5,000,000 Gold";
+const wchar_t blessingLabel[] = L"Blessing of Revival";
 __declspec(naked) void NpcActionsHook() {
     __asm {
         pushad
@@ -5361,6 +5368,7 @@ json InspectLevels(void* game, UnitAny* player, const Pending& request) {
             {"root_level", runRootLevel},
             {"waypoint_depth", waypointDepth},
             {"tyrael_blessings", reviveCharges.load()},
+            {"blessing_claimed", blessingClaimed.load()},
             {"blessing_ready", blessingReady.load()},
             {"waypoint_boss", source < 255 && zoneSlots[source].waypointBoss},
             {"abyss_entry_voice", abyssEntryVoice.load(std::memory_order_acquire)},
@@ -9559,6 +9567,7 @@ bool SyncReviveOverlay(UnitAny* player) {
     return true;
 }
 void CommitRunTransfer(const Pending& selected, int source, int destination) {
+    blessingClaimed.store(false);
     runRouteParent[source] = -1;
     runRouteNext[1] = runRootLevel = destination;
     runRouteParent[destination] = 1;
@@ -13174,7 +13183,7 @@ bool ParseRunSnapshot(const json& snapshot, UnitAny* player,
         resume.waypointCorpse = snapshot["waypoint_corpse"].get<bool>();
     }
     if ((snapshot.contains("blessing_return") || snapshot.contains("previous_room") ||
-            snapshot.contains("blessings")) &&
+            snapshot.contains("blessings") || snapshot.contains("blessing_claimed")) &&
         (departure || version != 4 || active == 20 || resume.zone.testOnly ||
          CharacterState::GetDeathMode(player) != CharacterState::DeathMode::Softcore)) {
         error = "invalid Tyrael route"; return false;
@@ -13182,6 +13191,13 @@ bool ParseRunSnapshot(const json& snapshot, UnitAny* player,
     if (snapshot.contains("blessings") &&
         !SnapshotInteger(snapshot, "blessings", 0, 3, resume.blessings)) {
         error = "invalid Tyrael blessing count"; return false;
+    }
+    if (snapshot.contains("blessing_claimed")) {
+        if (!snapshot["blessing_claimed"].is_boolean() || !resume.rootCleared ||
+            resume.zone.kind != Pending::ZoneKind::Shrine || snapshot.contains("blessing_return")) {
+            error = "invalid Sanctuary blessing claim"; return false;
+        }
+        resume.blessingClaimed = snapshot["blessing_claimed"].get<bool>();
     }
     if (snapshot.contains("blessing_return")) {
         if (!snapshot["blessing_return"].is_boolean() || !resume.rootCleared || active == 20 ||
@@ -13449,6 +13465,7 @@ bool SaveRunSnapshot(void* game, UnitAny* player, std::string& error, bool liveS
         *departure = std::move(snapshot);
         return true;
     }
+    if (blessingClaimed.load()) snapshot["blessing_claimed"] = true;
     if (const unsigned count = reviveCharges.load()) {
         snapshot["blessings"] = count;
         if (blessingReady.load() && !runDeathPending.load())
@@ -13485,26 +13502,6 @@ bool WriteRunSnapshot(const std::string& path, const json& snapshot, bool liveSa
     }
     if (liveSave) liveCheckpointBytes = std::move(bytes);
     error.clear();
-    return true;
-}
-bool CommitBlessingPurchase(void* game, UnitAny* player) {
-    const int level = runStage.load();
-    if (!game || game != runGame.load() || !player || player != runPlayer ||
-        !IsRunArenaLevel(level) || zoneSlots[level].kind != Pending::ZoneKind::Shrine ||
-        !runCleared[level] || runResume.active || runArrivalLevel || runDeathPending.load() ||
-        !runError.empty() || reviveCharges.load() >= 3 || !PortalArea(player, level) ||
-        CharacterState::GetDeathMode(player) != CharacterState::DeathMode::Softcore ||
-        !ObservationTelemetry::MatchesContext(runEpoch, game, player)) return false;
-    reviveCharges.fetch_add(1);
-    std::string error;
-    if (!SaveRunSnapshot(game, player, error, true)) {
-        reviveCharges.fetch_sub(1);
-        AbyssTrace("blessing.purchase_failed", player, error);
-        return false;
-    }
-    pendingPortalSound.store(2378); // S14 paladin_handofgod_cast (Fist of the Heavens).
-    if (!SyncReviveOverlay(player)) AbyssTrace("blessing.visual_failed", player);
-    AbyssTrace("blessing.purchased", player, "charges=" + std::to_string(reviveCharges.load()));
     return true;
 }
 void ActivateWaypoint(int level) {
@@ -13748,6 +13745,7 @@ json BeginRunResume(void* game, UnitAny* player, const Pending& entry,
     runSetPieces = runResume.setPieces;
     waypointDepth = runResume.waypointDepth;
     reviveCharges.store(runResume.blessings);
+    blessingClaimed.store(runResume.blessingClaimed);
     previousRoom = std::move(runResume.previousRoom);
     blessingReady.store(!previousRoom.is_null());
     blessingReturn = runResume.blessingReturn;
@@ -13844,7 +13842,7 @@ void ContinueRunResume(void* game, UnitAny* player) {
     runResume = {};
     runCheckpointDue.store(true, std::memory_order_release);
 }
-const char* PurchaseBlessing(void* game, UnitAny* player) {
+const char* ClaimBlessing(void* game, UnitAny* player) {
     // Only the client menu can arm one submission. Consume it even on refusal.
     const DWORD id = pendingBlessingNpc.exchange(0);
     const int area = runStage.load();
@@ -13854,7 +13852,8 @@ const char* PurchaseBlessing(void* game, UnitAny* player) {
         !runError.empty() || runDeathPending.load() || runDeathHandled.load() ||
         player->dwMode == PLAYER_MODE_DEATH || player->dwMode == PLAYER_MODE_DEAD ||
         CharacterState::GetDeathMode(player) != CharacterState::DeathMode::Softcore ||
-        reviveCharges.load() >= 3) return nullptr;
+        !CanClaimBlessing() || runResume.active || runArrivalLevel ||
+        !ObservationTelemetry::MatchesContext(runEpoch, game, player)) return nullptr;
     // D2Game+E0BF8 resolves the current interaction via +64 GUID, +68 type, +6C active.
     const BYTE* interaction = reinterpret_cast<const BYTE*>(player) + 0x64;
     UnitAny* npc = FindServerMonster(game, id);
@@ -13865,25 +13864,19 @@ const char* PurchaseBlessing(void* game, UnitAny* player) {
         npc->pPath->pRoom1->pRoom2->pLevel != player->pPath->pRoom1->pRoom2->pLevel ||
         D2COMMON_GetUnitDistance(player, npc) >= 9) return nullptr;
 
-    constexpr int price = 5000000;
-    const auto gold = [&](DWORD stat) { return int(D2COMMON_GetBaseStatSigned(player, stat, 0)); };
-    const int pocket = gold(STAT_GOLD), bank = gold(STAT_GOLDBANK);
-    const int carried = (std::min)(pocket, price);
-    if (pocket < 0 || bank < price - carried) return "You need 5,000,000 Gold for Tyrael's Blessing.";
-    const auto setGold = [&](DWORD stat, int value) {
-        if (gold(stat) != value) setNativeItemStat(player, stat, value, 0);
-        return gold(stat) == value;
-    };
-    if (setGold(STAT_GOLD, pocket - carried) &&
-        setGold(STAT_GOLDBANK, bank - (price - carried)) &&
-        CommitBlessingPurchase(game, player)) return "Tyrael's Blessing received.";
-    const bool restoredPocket = setGold(STAT_GOLD, pocket);
-    const bool restoredBank = setGold(STAT_GOLDBANK, bank);
-    if (!restoredPocket || !restoredBank) {
-        runError = "Tyrael's Blessing gold refund could not be verified";
-        return "Gold refund failed. Run halted.";
+    blessingClaimed.store(true);
+    reviveCharges.fetch_add(1);
+    std::string error;
+    if (!SaveRunSnapshot(game, player, error, true)) {
+        reviveCharges.fetch_sub(1);
+        blessingClaimed.store(false);
+        AbyssTrace("blessing.claim_failed", player, error);
+        return "Blessing of Revival unavailable. Try again.";
     }
-    return "Tyrael's Blessing unavailable. No Gold spent.";
+    pendingPortalSound.store(2378); // S14 paladin_handofgod_cast (Fist of the Heavens).
+    if (!SyncReviveOverlay(player)) AbyssTrace("blessing.visual_failed", player);
+    AbyssTrace("blessing.claimed", player, "charges=" + std::to_string(reviveCharges.load()));
+    return "Blessing of Revival received.";
 }
 void ReportStart(void* game, UnitAny* player, const json& result) {
     std::string text = !result.value("ok", false) ?
@@ -14356,7 +14349,7 @@ int __fastcall ChatHook(void* game, UnitAny* player, BYTE* packet, int size) {
         return 0;
     }
     if (command == "run bless") {
-        if (const char* result = PurchaseBlessing(game, player)) {
+        if (const char* result = ClaimBlessing(game, player)) {
             BYTE message[128] = {0x15, 1, 0};
             const size_t length = strlen(result);
             memcpy(message + 3, result, length);
