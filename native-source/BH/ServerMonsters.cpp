@@ -570,7 +570,7 @@ bool ValidEncounterRoster(const ServerMonsters::Request& request) {
             roster[1].superuniqueId == -1 && roster[1].classId == leader.classId &&
             roster[1].rank == Rank::Normal && roster[1].count == count - 1;
     }
-    if (!request.bossEncounter && roster.size() <= 10) {
+    if (!request.bossEncounter && roster.size() <= RoguelikeInvaders::MaxSquad) {
         if (const auto* company = RoguelikeInvaders::CompanyFor(leader.classId))
             return std::all_of(roster.begin(), roster.end(), [company](const auto& enemy) {
                 return RoguelikeInvaders::CompanyFor(enemy.classId) == company && enemy.count == 1 &&
@@ -623,9 +623,11 @@ bool ScaleMonsterLevel(UnitAny* unit, int level, int runDepth, int lifeBP) {
             nativeLevel, level, nativeHp, nativeMax, scaled)) return false;
     if (runDepth > 50 && RoguelikeInvaders::IsHero(unit->dwTxtFileNo))
         RoguelikeMonsterScaling::RaiseLifeFloor(scaled, level * level);
-    if (RoguelikeInvaders::CompanyFor(unit->dwTxtFileNo))
-        RoguelikeMonsterScaling::RaiseLifeFloor(scaled,
-            RoguelikeMonsterScaling::HireMinimums(runDepth).life);
+    if (RoguelikeInvaders::CompanyFor(unit->dwTxtFileNo)) {
+        constexpr int velocityPercent = 67;
+        gSetter(unit, velocityPercent, -60, 0);
+        if (static_cast<int>(gGetter(unit, velocityPercent, 0)) != -60) return false;
+    }
     const int bonus = RoguelikeMonsterScaling::LifeBonusBP(runDepth);
     scaled.maximumRaw = RoguelikeMonsterScaling::BoostRaw(scaled.maximumRaw, bonus);
     scaled.currentRaw = RoguelikeMonsterScaling::BoostRaw(scaled.currentRaw, bonus);
@@ -697,16 +699,13 @@ bool ScalePhysicalAttacks(UnitAny* unit, int runDepth) {
     // Normal-difficulty families can still have single-digit damage at
     // level 99. Raise weak attacks without giving non-attackers a new one.
     const int ramp = RoguelikeMonsterScaling::Ramp(runDepth);
-    const auto hire = RoguelikeMonsterScaling::HireMinimums(
-        RoguelikeInvaders::CompanyFor(unit->dwTxtFileNo) ? runDepth : 0);
     constexpr int stats[] = {STAT_MINIMUMDAMAGE, STAT_MAXIMUMDAMAGE,
         STAT_SECONDARYMINIMUMDAMAGE, STAT_SECONDARYMAXIMUMDAMAGE};
     for (const int stat : stats) {
         const int original = static_cast<int>(gGetter(unit, stat, 0));
         if (original <= 0) continue;
         const bool minimum = stat == STAT_MINIMUMDAMAGE || stat == STAT_SECONDARYMINIMUMDAMAGE;
-        const int floor = minimum ? (std::max)(ramp / 2, hire.minDamage) :
-            (std::max)(ramp, hire.maxDamage);
+        const int floor = minimum ? ramp / 2 : ramp;
         const int target = RoguelikeMonsterScaling::BoostRaw((std::max)(original, floor), bonus);
         if (target != original && (!SetEffective(unit, stat, target) ||
             static_cast<int>(gGetter(unit, stat, 0)) != target)) return false;
@@ -744,13 +743,11 @@ bool ScaleEncounterMonster(UnitAny* unit, int level, int runDepth,
     if (nativeLevel < 1 || nativeLevel > 65535 ||
         !ScaleMonsterForZone(unit, level, runDepth, uber.lifeBP))
         return false;
-    const auto hire = RoguelikeMonsterScaling::HireMinimums(
-        RoguelikeInvaders::CompanyFor(unit->dwTxtFileNo) ? runDepth : 0);
     const int ratingFloor = gGetter(unit, STAT_ATTACKRATING, 0) ?
         25 * RoguelikeMonsterScaling::Ramp(runDepth) : 0;
     return ScaleEncounterStat(unit, STAT_ATTACKRATING, level, nativeLevel,
-        (std::max)(ratingFloor, hire.attackRating), uber.ratingDefenseBP) &&
-        ScaleEncounterStat(unit, STAT_DEFENSE, level, nativeLevel, hire.defense, uber.ratingDefenseBP);
+        ratingFloor, uber.ratingDefenseBP) &&
+        ScaleEncounterStat(unit, STAT_DEFENSE, level, nativeLevel, 0, uber.ratingDefenseBP);
 }
 bool RoomCatalog(Level* level, std::array<Room2*, 512>& rooms, size_t& count, std::string& error) {
     HMODULE common = GetModuleHandleA("D2Common.dll");

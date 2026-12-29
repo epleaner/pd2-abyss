@@ -9,6 +9,11 @@
 namespace RoguelikeSummitGeometry { struct EventPreset; }
 
 namespace RoguelikeProgression {
+constexpr bool WaypointDepth(int depth) { return depth > 0 && depth % 25 == 0; }
+constexpr bool SavedWaypointDepth(int depth) {
+    // Earlier campaigns awarded checkpoints every ten, then twenty depths.
+    return WaypointDepth(depth) || (depth > 0 && depth % 10 == 0);
+}
 // Game subtiles, using the same square rings as encounter placement.
 inline constexpr int entryClearance = 10;
 struct VanillaArea {

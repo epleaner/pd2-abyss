@@ -7,7 +7,7 @@ void ActivateWaypoint(int level);
 bool ClearedWaypointBoss(int level) {
     const ZoneSlot& zone = zoneSlots[level];
     return zone.configured && zone.waypointBoss && BossZone(zone.kind) &&
-        WaypointMilestone(zone.absoluteDepth) && runCleared[level];
+        RoguelikeProgression::SavedWaypointDepth(zone.absoluteDepth) && runCleared[level];
 }
 
 int __fastcall OperateWaypoint(ContainerOperation* op, int operation) {
@@ -40,23 +40,7 @@ bool AttachWaypointOperator(BYTE* server) {
 
 // Walk the same connected floor as the exits. The waypoint has a 5x5
 // footprint but no blocking collision; keep its artwork clear of each exit.
-Room1* FindWaypointTile(void* game, UnitAny* player, int level, RunTile& tile) {
-    Room1* current = D2COMMON_GetRoomFromUnit(player);
-    if (!Readable(current, sizeof(Room1)) || !Readable(current->pRoom2, sizeof(Room2))) return nullptr;
-    const auto& zone = zoneSlots[level];
-    if (zone.preset) {
-        Level* area = current->pRoom2->pLevel;
-        tile = {int(area->dwPosX) * 5 + zone.preset->plaza.x,
-                int(area->dwPosY) * 5 + zone.preset->plaza.y};
-        Room2* owner = SummitRoomForTile(area, tile.x / 5, tile.y / 5, runError);
-        return owner && Readable(owner->pRoom1, sizeof(Room1)) &&
-            owner->pRoom1->pRoom2 == owner ? owner->pRoom1 : nullptr;
-    }
-    // Existing v0.8.137 saves still use their original combat floor.
-    const RunTile entry{player->pPath->xPos, player->pPath->yPos};
-    ChoiceFloor floor;
-    if (!BuildChoiceFloor(current->pRoom2->pLevel, entry, floor)) return nullptr;
-    RunLayout layout{};
+Room1* FindWaypointTile(void* game, Level* area, RunTile entry, int level, RunTile& tile, RunLayout& layout) {
     unsigned count = 0;
     for (size_t i = 0; i < runOwnedObjectCount; ++i) {
         const auto& owned = runOwnedObjects[i];
@@ -65,6 +49,17 @@ Room1* FindWaypointTile(void* game, UnitAny* player, int level, RunTile& tile) {
                 FindServerObject(game, owned.unitId, owned.classId))) return nullptr;
         layout.portals[count++] = {static_cast<int>(owned.path->dwPosX), static_cast<int>(owned.path->dwPosY)};
     }
+    const auto& zone = zoneSlots[level];
+    if (zone.preset) {
+        tile = {int(area->dwPosX) * 5 + zone.preset->plaza.x,
+                int(area->dwPosY) * 5 + zone.preset->plaza.y};
+        Room2* owner = SummitRoomForTile(area, tile.x / 5, tile.y / 5, runError);
+        return owner && Readable(owner->pRoom1, sizeof(Room1)) &&
+            owner->pRoom1->pRoom2 == owner ? owner->pRoom1 : nullptr;
+    }
+    // Existing v0.8.137 saves still use their original combat floor.
+    ChoiceFloor floor;
+    if (!BuildChoiceFloor(area, entry, floor)) return nullptr;
     std::vector<BYTE> visited(floor.owners.size());
     std::vector<size_t> cells;
     WalkChoiceFloor(floor, entry, &layout, visited, cells);
@@ -104,9 +99,14 @@ bool EnsureWaypoint(void* game, UnitAny* player, int level) {
         memcmp(server + 0xE1D90, signature, sizeof(signature)) ||
         !Readable(text, sizeof(ObjectTxt)) || text->nOperateFn != kWaypointOperate ||
         runOwnedObjectCount == kRunOwnedObjectCapacity) return false;
+    Room1* current = D2COMMON_GetRoomFromUnit(player);
+    if (!Readable(current, sizeof(Room1)) || !Readable(current->pRoom2, sizeof(Room2))) return false;
+    Level* area = current->pRoom2->pLevel;
+    const RunTile entry{player->pPath->xPos, player->pPath->yPos};
+    RunLayout layout{};
     RunTile tile{};
-    Room1* room = FindWaypointTile(game, player, level, tile);
-    if (!room) return false;
+    Room1* room = FindWaypointTile(game, area, entry, level, tile, layout);
+    if (!room || !PlanStash(area, entry, tile, layout)) return false;
     // The exits may already be live. Unlike Summit event setup, never roll
     // back the other objects in this room on a waypoint placement failure.
     UnitAny* object = ConstructSummitContainer(server + 0xE1D90, game, room, objectClass, tile.x, tile.y);
@@ -135,5 +135,11 @@ bool EnsureWaypoint(void* game, UnitAny* player, int level) {
         choiceNames[id] = std::move(name);
     }
     if (object->dwMode != 2) containerChangeMode(object, 2);
+    const json stash = CreateRunStash(game, level, layout.actorRooms[0], layout.actors[0]);
+    if (!stash.value("ok", false)) {
+        runError = "activated waypoint stash creation failed";
+        AbyssTrace("waypoint.stash_failed", player, runError);
+        return false;
+    }
     return true;
 }

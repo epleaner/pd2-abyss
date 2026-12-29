@@ -25,23 +25,15 @@ struct HeroPiece {
 struct Company {
     StockClass monster;
     const wchar_t* name;
-    const char* elite;
     int variants;
-    HeroPiece unique, word;
 };
-// Compiled S14 ordinals, not the discontinuous source hcIdx column. Both
-// casters use wands for their rare mastery suffixes. Mist avoids reanimation.
+// Compiled S14 ordinals, not the discontinuous source hcIdx column.
 inline constexpr Company companies[] = {
-    {{1283, 35}, L"Rogues", "6l7", 3,
-        {"6lw", 4, 266, "Windforce"}, {"6lw", 4, 114, "Mist", 5}},
-    {{1286, 36}, L"Desert Guards", "7sr", 3,
-        {"7sr", 4, 382, "Arioc's Needle"}, {"7sr", 4, 101, "Infinity", 4}},
-    {{1289, 28}, L"Iron Wolves", "7bw", 3,
-        {"obc", 4, 367, "Eschuta's temper"}, {"6ws", 4, 181, "Phoenix", 4}},
-    {{1292, 28}, L"Ascendants", "7bw", 2,
-        {"7bw", 4, 351, "Boneshade"}, {"6ws", 4, 62, "Obsession", 6}},
-    {{1294, 36}, L"Barbarians", "7bs", 2,
-        {"7gd", 4, 261, "The Grandfather"}, {"7gd", 4, 26, "Breath of the Dying", 6}},
+    {{1283, 35}, L"Rogues", 3},
+    {{1286, 36}, L"Desert Guards", 3},
+    {{1289, 28}, L"Iron Wolves", 3},
+    {{1292, 28}, L"Ascendants", 2},
+    {{1294, 36}, L"Barbarians", 2},
 };
 constexpr const Company* CompanyFor(int id) {
     for (const auto& company : companies)
@@ -59,12 +51,16 @@ inline constexpr HireSkills hireSkills[] = {
 constexpr const HireSkills* SkillsFor(int id) {
     return CompanyFor(id) ? &hireSkills[id - companies[0].monster.id] : nullptr;
 }
+inline constexpr int MaxSquad = 3;
 constexpr int SquadSize(int depth) {
-    return depth < 80 ? 0 : depth >= 170 ? 10 : 1 + (depth - 80) / 10;
+    return depth < 80 ? 0 : depth >= 100 ? MaxSquad : 1 + (depth - 80) / 10;
 }
 // Rank and equipment never depend on how many enemies rolled or survived.
 constexpr int SkillRank(int depth) {
-    return depth < 80 ? 0 : depth >= 200 ? 40 : 10 + (depth - 80) / 4;
+    return depth < 80 ? 0 : depth >= 100 ? 5 : 1 + (depth - 80) / 5;
+}
+constexpr int AuraRank(int aura, int depth) {
+    return aura == 119 && depth >= 80 ? 1 : SkillRank(depth);
 }
 
 // S14 Weapons/Armor exceptional and elite upgrades of the Invader MonStats2
@@ -106,13 +102,12 @@ constexpr bool Caster(int monster) {
     return (monster >= 1289 && monster <= 1293) || monster == 1186 || monster == 1187 || monster == 1189;
 }
 
-// Both kinds of invader use the same promotion schedule. Preserve a hero's
-// existing rare unlock at 70, before hostile hirelings can appear.
+// Only Twins promote to rares, uniques and runewords.
 constexpr HeroKit Outfit(int monster, int depth, const char* weapon,
     HeroPiece unique, HeroPiece word) {
     const bool fire = FireCaster(monster);
     const bool caster = Caster(monster);
-    HeroKit kit{depth < 99 ? depth : 99, depth < (IsHero(monster) ? 70 : 90) ? 4 : 6, {
+    HeroKit kit{depth < 99 ? depth : 99, depth < 70 ? 4 : 6, {
         {weapon, 4}, {"uhm", 1}, {"utp", 3}, {"uhg", 10}, {"uhb", 9}, {"uhc", 8},
     }};
     auto& pieces = kit.pieces;
@@ -137,9 +132,11 @@ constexpr HeroKit Outfit(int monster, int depth, const char* weapon,
     return kit;
 }
 
-constexpr HeroKit HireGear(const Company& company, int depth) {
+// Keep the native aura carrier, not player weapons (Arioc's ignores defense)
+// or armor sets stacked on top of the ordinary monster depth curve.
+constexpr HeroKit HireGear(int depth) {
     if (depth < 80) return {};
-    return Outfit(company.monster.id, depth, company.elite, company.unique, company.word);
+    return {depth < 99 ? depth : 99, 4, {{"uhm", 1}}};
 }
 
 constexpr HeroKit HeroGear(int monster, int depth) {
@@ -150,13 +147,13 @@ constexpr HeroKit HeroGear(int monster, int depth) {
     };
     // Compiled S14 UniqueItems and Runes indices, in Invader row order.
     constexpr Hero heroes[] = {
-        {"am6", "amb", companies[0].unique, {"amb", 4, 70, "Faith", 4}},
+        {"am6", "amb", {"6lw", 4, 266, "Windforce"}, {"amb", 4, 70, "Faith", 4}},
         {"9lw", "7lw", {"7lw", 4, 368, "Firelizard's Talons"}, {"7lw", 4, 42, "Chaos", 3}},
-        {"9bs", "7bs", companies[4].unique, companies[4].word},
+        {"9bs", "7bs", {"7gd", 4, 261, "The Grandfather"}, {"7gd", 4, 26, "Breath of the Dying", 6}},
         {"9cl", "7cl", {"7fl", 4, 360, "Stormlash"}, {"7fl", 4, 37, "Heart of the Oak", 4}},
-        {"9bw", "7bw", companies[3].unique, {"7bw", 4, 22, "White", 2}},
+        {"9bw", "7bw", {"7bw", 4, 351, "Boneshade"}, {"7bw", 4, 22, "White", 2}},
         {"9fl", "7fl", {"7sc", 4, 371, "Heaven's Light"}, {"7wa", 4, 83, "Death", 5}},
-        {"8cs", "6cs", {"6ws", 4, 322, "Mang Song's Lesson"}, companies[3].word},
+        {"8cs", "6cs", {"6ws", 4, 322, "Mang Song's Lesson"}, {"6ws", 4, 62, "Obsession", 6}},
     };
     const auto& hero = heroes[monster - 1183];
     const bool shield = monster >= 1186 && monster <= 1188;
@@ -194,7 +191,8 @@ constexpr HireMods HireAffixes(int monster, int slot, int depth) {
 }
 constexpr unsigned HireAffixCount(int depth, bool hero) {
     if (depth < 80) return 0;
-    if (depth < 90) return hero ? 3 : 2;
+    if (!hero) return 2;
+    if (depth < 90) return 3;
     return depth >= 105 ? 6 : 3 + (depth - 90) / 5;
 }
 constexpr int HireRollFloor(int low, int high, int depth) {

@@ -423,7 +423,7 @@ void ResetBlessings() {
     previousRoom = nullptr;
     blessingReturn = false;
 }
-constexpr bool WaypointMilestone(int depth) { return depth > 0 && depth % 20 == 0; }
+constexpr bool WaypointMilestone(int depth) { return RoguelikeProgression::WaypointDepth(depth); }
 // A normal client skill selection is required; keep its temporary skill stable.
 std::atomic<bool> runAuraPending{false};
 enum class RunAuraCastState : int { Idle, Send, Sent, Failed };
@@ -674,7 +674,9 @@ BOOL __stdcall SanctuaryBankRoom(Room1* room) {
         if (caller != check.caller) continue;
         const int level = runStage.load(std::memory_order_acquire);
         if (level <= 0 || level >= 255 || !runStashIds[level] || !runCleared[level] ||
-            zoneSlots[level].kind != Pending::ZoneKind::Shrine ||
+            (zoneSlots[level].kind != Pending::ZoneKind::Shrine &&
+             zoneSlots[level].kind != Pending::ZoneKind::Merchant &&
+             !(zoneSlots[level].waypointBoss && waypointDepth == zoneSlots[level].absoluteDepth)) ||
             !zoneGame || zoneGame != runGame.load() || !runPlayer || !room ||
             !room->pRoom2 || !room->pRoom2->pLevel ||
             room->pRoom2->pLevel->dwLevelNo != static_cast<DWORD>(level)) break;
@@ -8487,6 +8489,36 @@ bool PortalInView(RunTile entry, RunTile tile) {
     // diagonals. At 16x8 pixels per subtile this leaves room for the HUD.
     return std::abs(tile.x - entry.x) + std::abs(tile.y - entry.y) <= 16;
 }
+// Reserve a reachable bank without blocking a merchant, an exit or the platform.
+bool PlanStash(Level* area, RunTile entry, RunTile anchor, RunLayout& layout) {
+    ChoiceFloor floor;
+    if (!BuildChoiceFloor(area, entry, floor)) return false;
+    std::vector<BYTE> visited(floor.owners.size());
+    std::vector<size_t> queue;
+    const unsigned index = layout.actorCount;
+    for (int radius = 4; radius <= 8; ++radius) {
+        for (int dy = -radius; dy <= radius; ++dy) for (int dx = -radius; dx <= radius; ++dx) {
+            const RunTile tile{anchor.x + dx, anchor.y + dy};
+            if (RunTileDistance(anchor, tile) != radius || !floor.Contains(tile.x, tile.y) ||
+                RunTileDistance(entry, tile) <= 2) continue;
+            const auto owner = floor.owners[floor.Index(tile.x, tile.y)];
+            if (!owner || owner == UINT16_MAX) continue;
+            const auto& target = floor.rooms[owner - 1];
+            const auto close = [&](RunTile other) { return RunTileDistance(tile, other) < 4; };
+            if (std::any_of(layout.actors.begin(), layout.actors.begin() + index, close) ||
+                std::any_of(layout.portals.begin(), layout.portals.end(), close) ||
+                !RunTileFree(target.room, target.map, tile.x, tile.y)) continue;
+            layout.actors[index] = tile;
+            layout.actorCount = index + 1;
+            if (ChoicePortalsAccessible(floor, entry, layout, visited, queue)) {
+                layout.actorRooms[index] = target.room;
+                return true;
+            }
+            layout.actorCount = index;
+        }
+    }
+    return false;
+}
 unsigned PlanClearChoices(Room1* current, UnitAny* player, RunLayout& layout,
     const RunLayout* preferred = nullptr, bool fixedExits = false) {
     if (!player || !player->pPath || !Readable(current, sizeof(Room1)) ||
@@ -9156,42 +9188,47 @@ bool IsRunOwnedTrigger(void* game, const Pending& request) {
          request.expectedEpoch == runEpoch);
 }
 
+void WriteAbyssDetail(const char* detail, bool suppressRepeat = false);
 json CreateTrigger(void* game, UnitAny* player, const Pending& request,
     const RunTile* planned = nullptr, Room1* plannedRoom = nullptr) {
+    auto reject = [&request](const char* event, const std::string& reason) {
+        if (request.townEntry) WriteAbyssDetail(event);
+        return Failure(reason);
+    };
     if (!ObservationTelemetry::MatchesContext(request.expectedEpoch, game, player) ||
         !player || player->dwUnitId != request.playerId ||
         !player->pPath || !player->pPath->pRoom1 || !player->pPath->pRoom1->pRoom2 ||
         !player->pPath->pRoom1->pRoom2->pLevel ||
         player->pPath->pRoom1->pRoom2->pLevel->dwLevelNo != request.triggerSource)
-        return Failure("stale game or wrong arena");
+        return reject("entrance.trigger.context", "stale game or wrong arena");
     if (!hookPairReady.load(std::memory_order_acquire) ||
         !request.triggerJob || *request.triggerJob <= 0 ||
         *request.triggerJob >= 255 || !TargetAvailable(player, *request.triggerJob))
-        return Failure("choice destination was already generated or click unavailable");
+        return reject("entrance.trigger.destination", "choice destination was already generated or click unavailable");
     std::string error;
-    if (!VerifiedPortalEntry(error)) return Failure(error);
+    if (!VerifiedPortalEntry(error)) return reject("entrance.trigger.binding", error);
     if ((*request.triggerJob >= 138 || request.triggerSource >= 138) &&
         !InstallArenaActLookup(error))
-        return Failure("scoped arena act lookup unavailable: " + error);
+        return reject("entrance.trigger.act", "scoped arena act lookup unavailable: " + error);
     HMODULE server = GetModuleHandleA("D2Game.dll");
     const BYTE* factory = reinterpret_cast<const BYTE*>(server) + 0xE1D90;
     const BYTE signature[] = {0x83, 0xec, 0x08, 0x56, 0x57, 0x8b, 0xf9};
     if (!Readable(factory, sizeof(signature)) ||
         memcmp(factory, signature, sizeof(signature)))
-        return Failure("unrecognized S13 object constructor");
+        return reject("entrance.trigger.constructor", "unrecognized S13 object constructor");
     const Pending::Zone& roll = *request.zoneJob;
     sgptDataTable* table = Tables();
     if (!table || !table->pMonStatsTxt ||
         static_cast<DWORD>(roll.classId) >= table->dwMonStatsRecs ||
         !Readable(table->pMonStatsTxt + roll.classId, sizeof(MonStatsTxt)))
-        return Failure("choice monster catalog unavailable");
+        return reject("entrance.trigger.catalog", "choice monster catalog unavailable");
     const wchar_t* monsterName =
         D2LANG_GetLocaleText(table->pMonStatsTxt[roll.classId].wNameStr);
     if (!monsterName || !Readable(monsterName, sizeof(wchar_t)) ||
         wcsnlen_s(monsterName, 48) == 48)
-        return Failure("choice monster name unavailable");
+        return reject("entrance.trigger.monster_name", "choice monster name unavailable");
     Room1* room = D2COMMON_GetRoomFromUnit(player);
-    if (!room || !room->Coll) return Failure("source room unavailable");
+    if (!room || !room->Coll) return reject("entrance.trigger.room", "source room unavailable");
     if (plannedRoom && plannedRoom != room) {
         if (!planned || !Readable(plannedRoom, sizeof(Room1)) ||
             !Readable(plannedRoom->pRoom2, sizeof(Room2)) ||
@@ -9208,16 +9245,16 @@ json CreateTrigger(void* game, UnitAny* player, const Pending& request,
                 {"error", "planned choice tile obstructed"}};
         x = planned->x; y = planned->y;
     } else if (!FindPortalTile(room, player, x, y))
-        return Failure("no safe unoccupied trigger tile");
+        return reject("entrance.trigger.tile", "no safe unoccupied trigger tile");
     ChoiceName name{request.playerId, request.triggerSource, request.expectedEpoch, {}};
     if (request.resumeRun && request.resumeSnapshot) {
         RoguelikePortalLabels::Request resumeLabel;
         resumeLabel.kind = RoguelikePortalLabels::Kind::Resume;
         if (!RoguelikePortalLabels::Format(resumeLabel, name.text, 2048))
-            return Failure("resume label could not be rendered");
+            return reject("entrance.trigger.resume_label", "resume label could not be rendered");
     } else if (!FormatChoiceName(name.text, monsterName, roll,
             request.townEntry, *table, *request.triggerJob)) {
-        return Failure("choice label could not be rendered");
+        return reject("entrance.trigger.label", "choice label could not be rendered");
     }
     UnitAny* trigger = nullptr;
     // ECX=unit type, EDX=object class; stack=x,y,game,room,1,1,0.
@@ -9243,6 +9280,9 @@ json CreateTrigger(void* game, UnitAny* player, const Pending& request,
     const bool tracked = !placed || !runOwned ||
         RecordRunOwnedObject(game, player, trigger, request.triggerSource);
     const DWORD triggerId = placed ? trigger->dwUnitId : 0;
+    if (request.townEntry && !(placed && untouched && tracked))
+        WriteAbyssDetail(!placed ? "entrance.trigger.placement" :
+            !untouched ? "entrance.trigger.generated" : "entrance.trigger.tracking");
     if (placed && runOwned && !tracked) {
         if (player->pPath->pTargetUnit == trigger)
             ReleaseSelectedTarget(player);
@@ -10014,6 +10054,11 @@ void RecoverBossDeaths(void* game, int level) {
         }
     }
 }
+json CreateRunStash(void* game, int level, Room1* room, RunTile tile) {
+    json stash = CreateSanctuaryObject(game, room, kSanctuaryStashClass, 0, tile);
+    if (stash.value("ok", false)) runStashIds[level] = stash["object_id"].get<DWORD>();
+    return stash;
+}
 json CreateSanctuaryEvent(void* game, UnitAny* player, int level,
     const ZoneSlot& zone, const RunLayout& layout) {
     const auto room = [&](unsigned i) {
@@ -10033,9 +10078,8 @@ json CreateSanctuaryEvent(void* game, UnitAny* player, int level,
         others.push_back(std::move(shrine));
     }
     json event = well;
-    json stash = CreateSanctuaryObject(game, room(7), kSanctuaryStashClass, 0, layout.actors[7]);
+    json stash = CreateRunStash(game, level, room(7), layout.actors[7]);
     if (!stash.value("ok", false)) return stash;
-    runStashIds[level] = stash["object_id"].get<DWORD>();
     event["stash"] = std::move(stash);
     if (!runChestSettled[level][0]) {
         json chest = CreateZoneChest(game, player, layout.actors[1], room(1));
@@ -10198,7 +10242,11 @@ bool PlanNonCombatLayout(UnitAny* player, int level, const ZoneSlot& zone, RunLa
     Room1* room = D2COMMON_GetRoomFromUnit(player);
     using Kind = Pending::ZoneKind;
     switch (zone.kind) {
-    case Kind::Merchant: return PlanRunLayout(room, player, 4, layout, false);
+    case Kind::Merchant: {
+        if (!PlanRunLayout(room, player, 4, layout, false)) return false;
+        const RunTile entry{player->pPath->xPos, player->pPath->yPos};
+        return PlanStash(room->pRoom2->pLevel, entry, entry, layout);
+    }
     case Kind::Shrine: {
         const unsigned count = CharacterState::GetDeathMode(player) ==
             CharacterState::DeathMode::Softcore ? 9 : 8;
@@ -10346,6 +10394,11 @@ json CompleteNonCombatZone(void* game, UnitAny* player, int level,
                         OwnedEssences(player), random());
                 }
             }
+        }
+        if (event.value("ok", false)) {
+            json stash = CreateRunStash(game, level, layout.actorRooms[4], layout.actors[4]);
+            if (!stash.value("ok", false)) event = std::move(stash);
+            else event["stash"] = std::move(stash);
         }
     } else if (zone.kind == Pending::ZoneKind::Chest) {
         event = {{"ok", true}, {"status", "chests_spawned"},
@@ -10571,7 +10624,7 @@ UnitAny* BuildHirePiece(void* game, Drop* drop, int flags, HireConstruction& req
         if (item && piece.slot == 1) {
             const auto* skills = RoguelikeInvaders::SkillsFor(request.owner->dwTxtFileNo);
             if (skills && skills->aura)
-                setNativeItemStat(item, 151, RoguelikeInvaders::SkillRank(request.depth), skills->aura);
+                setNativeItemStat(item, 151, RoguelikeInvaders::AuraRank(skills->aura, request.depth), skills->aura);
         }
         return item;
     };
@@ -10674,7 +10727,7 @@ bool LimitHireResistances(UnitAny* monster) {
 bool EquipInvader(void* game, UnitAny* monster, int depth, json& observation) {
     using namespace RoguelikeInvaders;
     const auto* company = CompanyFor(monster->dwTxtFileNo);
-    const auto kit = company ? HireGear(*company, depth) : HeroGear(monster->dwTxtFileNo, depth);
+    const auto kit = company ? HireGear(depth) : HeroGear(monster->dwTxtFileNo, depth);
     if (!kit.level) return false;
     const BYTE* image = reinterpret_cast<const BYTE*>(GetModuleHandleA("D2Game.dll"));
     if (!image) return false;
@@ -12348,20 +12401,11 @@ void AppendAbyssLog(const char* line, DWORD length) {
     }
     CloseHandle(file);
 }
-void AbyssTrace(const char* event, UnitAny* player, const std::string& reason, bool suppressRepeat) {
-    // Rejected preflights can repeat every frame until the player exits.
+// Client readiness and teardown must not sample server-owned run or unit state.
+void WriteAbyssDetail(const char* detail, bool suppressRepeat) {
     static std::mutex traceMutex;
     static std::string previous;
     std::lock_guard<std::mutex> guard(traceMutex);
-    const int area = runStage.load();
-    const int depth = area >= 13 && area <= 254 ? zoneSlots[area].absoluteDepth : 0;
-    char detail[512];
-    snprintf(detail, sizeof(detail),
-        "%s run=%llu area=%d depth=%d waypoint=%d pending=%d handled=%d class=%d mode=%d level=%d %.224s",
-        event, static_cast<unsigned long long>(runActiveSerial), area, depth, waypointDepth,
-        int(runDeathPending.load()), int(runDeathHandled.load()),
-        player ? int(player->dwTxtFileNo) : -1, player ? int(player->dwMode) : -1,
-        player ? int(D2COMMON_GetUnitStat(player, STAT_LEVEL, 0)) : -1, reason.c_str());
     if (suppressRepeat && previous == detail) return;
     previous = detail;
     SYSTEMTIME now{};
@@ -12372,6 +12416,29 @@ void AbyssTrace(const char* event, UnitAny* player, const std::string& reason, b
         now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute, now.wSecond,
         now.wMilliseconds, GetCurrentProcessId(), detail);
     if (length > 0 && length < sizeof(line)) AppendAbyssLog(line, static_cast<DWORD>(length));
+}
+void AbyssTrace(const char* event, UnitAny* player, const std::string& reason, bool suppressRepeat) {
+    const int area = runStage.load();
+    const int depth = area >= 13 && area <= 254 ? zoneSlots[area].absoluteDepth : 0;
+    char detail[512];
+    snprintf(detail, sizeof(detail),
+        "%s run=%llu area=%d depth=%d waypoint=%d pending=%d handled=%d class=%d mode=%d level=%d %.224s",
+        event, static_cast<unsigned long long>(runActiveSerial), area, depth, waypointDepth,
+        int(runDeathPending.load()), int(runDeathHandled.load()),
+        player ? int(player->dwTxtFileNo) : -1, player ? int(player->dwMode) : -1,
+        player ? int(D2COMMON_GetUnitStat(player, STAT_LEVEL, 0)) : -1, reason.c_str());
+    WriteAbyssDetail(detail, suppressRepeat);
+}
+// One record per automatic gate per game, even if retries cycle through
+// several gates. Manual requests and terminal outcomes are never suppressed.
+enum class EntranceGate { Enter, Hooks, Game, Player, Town, Death, Client,
+    Memory, Signature, Mode, Title, Queue, Retry, Sent, SendFailed, Receipt,
+    Ignored, Epoch, Start };
+std::atomic<unsigned> entranceGates{0};
+void EntranceOnce(EntranceGate gate, const char* event) {
+    const unsigned bit = 1u << static_cast<unsigned>(gate);
+    if (!(entranceGates.load() & bit) && !(entranceGates.fetch_or(bit) & bit))
+        WriteAbyssDetail(event);
 }
 bool RunSnapshotPath(const std::string& character, std::string& path) {
     std::string directory;
@@ -12504,7 +12571,7 @@ bool ValidLabEncounter(const json& options, int depth) {
             continue;
         }
         int number;
-        const int limit = key == "hunters" ? 2 : key == "mercenaries" ? 10 :
+        const int limit = key == "hunters" ? 2 : key == "mercenaries" ? RoguelikeInvaders::MaxSquad :
             key == "company" ? 5 : (key == "first" || key == "second") ? 6 : -1;
         if (limit < 0 || !SnapshotInteger(options, key.c_str(), 0, limit, number)) return false;
         if (key == "hunters") hunters = number;
@@ -12847,8 +12914,7 @@ bool ReadZoneSnapshot(const json& value, int expectedLevel, int legacyDepth,
     if (value.contains("waypoint_boss")) {
         if (!value["waypoint_boss"].is_boolean()) return false;
         zone.waypointBoss = value["waypoint_boss"].get<bool>();
-        // Pre-change routes can have earned checkpoints every ten depths.
-        if (zone.waypointBoss && (zone.absoluteDepth % 10 != 0 ||
+        if (zone.waypointBoss && (!RoguelikeProgression::SavedWaypointDepth(zone.absoluteDepth) ||
             zone.kind != Pending::ZoneKind::Boss)) return false;
     }
     if (value.contains("waypoint_act") && (!zone.waypointBoss || level < 138 ||
@@ -13508,7 +13574,7 @@ void ActivateWaypoint(int level) {
     if (!IsRunArenaLevel(level) || level != runStage.load() || runResume.active ||
         !zoneSlots[level].waypointBoss || !runPlayer) return;
     const int depth = zoneSlots[level].absoluteDepth;
-    if (depth <= waypointDepth || !WaypointMilestone(depth) ||
+    if (depth <= waypointDepth || !RoguelikeProgression::SavedWaypointDepth(depth) ||
         CharacterState::GetDeathMode(runPlayer) != CharacterState::DeathMode::Softcore) return;
     const int previous = waypointDepth;
     auto priorZone = std::move(waypointZone);
@@ -13589,12 +13655,28 @@ bool BuildFreshRunRootZone(int target, unsigned seed,
     return true;
 }
 json StartTownRun(void* game, UnitAny* player, bool automatic = false) {
+    auto fail = [automatic](const char* stage, const std::string& error) {
+        char detail[128];
+        snprintf(detail, sizeof(detail), "entrance.failed source=%s stage=%s",
+            automatic ? "auto" : "manual", stage);
+        if (automatic && !strcmp(stage, "epoch"))
+            EntranceOnce(EntranceGate::Epoch, detail);
+        else WriteAbyssDetail(detail);
+        return Failure(error);
+    };
     if (!PortalArea(player, 1) || runGame.load(std::memory_order_acquire))
-        return Failure("start a fresh run in Rogue Encampment");
+        return fail(runGame.load() ? "active_run" : "town", "start a fresh run in Rogue Encampment");
+    const auto deathMode = CharacterState::GetDeathMode(player);
+    const char* hc = deathMode == CharacterState::DeathMode::Hardcore ? "yes" :
+        deathMode == CharacterState::DeathMode::Softcore ? "no" : "unknown";
+    char detail[160];
+    snprintf(detail, sizeof(detail), "entrance.start source=%s hc=%s", automatic ? "auto" : "manual", hc);
+    if (automatic) EntranceOnce(EntranceGate::Start, detail);
+    else WriteAbyssDetail(detail);
     autoEntrance.store(AutoEntrance::Handled, std::memory_order_release);
     std::string error;
     if (!CharacterState::RestoreLevelOneLife(game, player, error))
-        return Failure("fresh run life restoration failed: " + error);
+        return fail("life", "fresh run life restoration failed: " + error);
     ServerMonsters::Request observe;
     observe.operation = ServerMonsters::Operation::Observe;
     const json state = ObservationTelemetry::Capture(game, player, observe);
@@ -13604,7 +13686,7 @@ json StartTownRun(void* game, UnitAny* player, bool automatic = false) {
         // The client can enter town before the server has published its
         // first coherent epoch. No entrance or saved route has been touched.
         if (automatic) autoEntrance.store(AutoEntrance::Waiting, std::memory_order_release);
-        return Failure("game epoch unavailable for run entrance");
+        return fail("epoch", "game epoch unavailable for run entrance");
     }
     const std::string epoch = state["session_epoch"].get<std::string>();
     if (runAreaUsageGame != game || runAreaUsageEpoch != epoch) {
@@ -13614,21 +13696,21 @@ json StartTownRun(void* game, UnitAny* player, bool automatic = false) {
     }
     const json portalCleanup = RemoveRunOwnedObjects(game, player);
     if (!portalCleanup.value("ok", false))
-        return Failure("previous run portal cleanup uncertain: " + portalCleanup.dump());
+        return fail("cleanup", "previous run portal cleanup uncertain: " + portalCleanup.dump());
     if (!ResetZoneRows(error, game, epoch))
-        return Failure("prior run zone restoration failed: " + error);
+        return fail("restore", "prior run zone restoration failed: " + error);
     error.clear();
     const std::uint64_t entrySerial = ++runEntrySerial;
     const std::string id = "native-entry:" + epoch + ":" +
         std::to_string(entrySerial);
     {
         std::lock_guard<std::mutex> lock(mutex);
-        if (ownedJobs.count(id)) return Failure("run entrance was already opened in this game");
+        if (ownedJobs.count(id)) return fail("duplicate", "run entrance was already opened in this game");
     }
     std::shared_ptr<RunResumeState> saved;
     if (!LoadRunSnapshot(player, saved, error)) {
         AbyssTrace("town.route_unavailable", player);
-        return Failure("saved route snapshot unavailable: " + error);
+        return fail("snapshot", "saved route snapshot unavailable: " + error);
     }
     AbyssTrace(saved ? "town.saved_route" : "town.no_route", player,
         saved ? "saved_waypoint=" + std::to_string(saved->waypointDepth) +
@@ -13640,7 +13722,7 @@ json StartTownRun(void* game, UnitAny* player, bool automatic = false) {
         const bool waypoint = saved->waypointDepth || saved->blessingReturn || !saved->previousRoom.is_null();
         if (!ServerSpawns::RecoverSavedCorpse(game, player, waypoint, recovered, error)) {
             AbyssTrace("recovery.failed", player, error);
-            return Failure("saved death recovery failed: " + error);
+            return fail("corpse", "saved death recovery failed: " + error);
         }
         if (recovered) AbyssTrace(waypoint ? "recovery.waypoint" : "recovery.reset", player);
         if (recovered && !waypoint) saved.reset();
@@ -13652,22 +13734,22 @@ json StartTownRun(void* game, UnitAny* player, bool automatic = false) {
                 if (saved->setPieces[i]) room["set_pieces"].push_back(i);
             if (!SaveBlessingDeath(room, saved->blessings, error) ||
                 !LoadRunSnapshot(player, saved, error) || !saved)
-                return Failure("saved blessing recovery failed: " + error);
+                return fail("blessing", "saved blessing recovery failed: " + error);
             LoseCarriedGold(player);
         } else if (recovered && !saved->blessingReturn && !saved->waypointPending && !saved->waypointCorpse) {
             if (!PrepareWaypointResume(*saved, error))
-                return Failure("saved waypoint recovery failed: " + error);
+                return fail("waypoint", "saved waypoint recovery failed: " + error);
             LoseCarriedGold(player);
         }
     }
     liveCheckpointBytes.clear();
     const int rootLevel = saved ? saved->rootLevel : FindFreshRunRoot(player, error);
     if (!rootLevel)
-        return Failure("fresh run destination unavailable: " + error);
+        return fail("destination", "fresh run destination unavailable: " + error);
     Pending::Zone freshRoot{};
     if (!saved && rootLevel != 20 && !BuildFreshRunRootZone(rootLevel,
             static_cast<unsigned>(entrySerial), freshRoot, error))
-        return Failure("fresh run root encounter unavailable: " + error);
+        return fail("encounter", "fresh run root encounter unavailable: " + error);
     const auto& rootZone = saved ? saved->zone : freshRoot;
     if (rootLevel != 20) {
         Pending configure{};
@@ -13681,10 +13763,10 @@ json StartTownRun(void* game, UnitAny* player, bool automatic = false) {
             std::string restoreError;
             if (!ResetZoneRows(restoreError, game, epoch))
                 error += "; zone restoration uncertain: " + restoreError;
-            return Failure("run root configuration failed: " + error);
+            return fail("configure", "run root configuration failed: " + error);
         }
     }
-    if (!InstallChoiceNames(error)) return Failure("run labels unavailable: " + error);
+    if (!InstallChoiceNames(error)) return fail("labels", "run labels unavailable: " + error);
     UpgradePortalStacks(player);
     auto entry = std::make_shared<Pending>();
     entry->id = id;
@@ -13701,9 +13783,13 @@ json StartTownRun(void* game, UnitAny* player, bool automatic = false) {
     entry->resumeSnapshot = std::move(saved);
     if (!ReservePortalNonce(id, entry->fingerprint,
             {{"ok", false}, {"status", "unconfirmed"}, {"request_id", id}}))
-        return Failure("run entrance receipt capacity reached");
+        return fail("receipt_capacity", "run entrance receipt capacity reached");
     RememberOwned(entry);
     json result = CreateTrigger(game, player, *entry);
+    snprintf(detail, sizeof(detail), "entrance.create source=%s hc=%s target=%d resume=%d outcome=%s",
+        automatic ? "auto" : "manual", hc, rootLevel, int(entry->resumeRun),
+        result.value("ok", false) ? "created" : result.contains("object_id") ? "uncertain" : "failed");
+    WriteAbyssDetail(detail);
     result["resume_available"] = entry->resumeRun;
     result["previous_portal_cleanup"] = portalCleanup;
     result["run_serial"] = entrySerial;
@@ -14376,10 +14462,11 @@ int __fastcall ChatHook(void* game, UnitAny* player, BYTE* packet, int size) {
     if (command == kAutoEntranceCommand) {
         auto expected = AutoEntrance::Queued;
         if (autoEntrance.compare_exchange_strong(expected, AutoEntrance::Handled)) {
+            EntranceOnce(EntranceGate::Receipt, "entrance.auto.received");
             const auto result = StartTownRun(game, player, true);
             if (autoEntrance.load(std::memory_order_acquire) == AutoEntrance::Handled)
                 ReportStart(game, player, result);
-        }
+        } else EntranceOnce(EntranceGate::Ignored, "entrance.auto.ignored");
         return 0;
     }
     if (command == "run start") {
@@ -15339,11 +15426,11 @@ int TakeZoneArena(RoguelikeProgression::OfferArenas& pool,
         random, preferCompact, usage, preset);
 }
 
-bool ThreeForwardExits(Pending::ZoneKind source, int nextDepth) {
+bool ThreeForwardExits(const ZoneSlot& source, int nextDepth) {
     // The single mandatory gate overrides even an event's usual three exits.
     // Its clear and every recovery both plan three paths to the following depth.
     return !WaypointMilestone(nextDepth) &&
-        (WaypointMilestone(nextDepth - 1) || RequiresThreeExits(source));
+        (source.waypointBoss || WaypointMilestone(nextDepth - 1) || RequiresThreeExits(source.kind));
 }
 void RollForwardOffers(void* game, int level, unsigned choiceCount, bool threeExits,
     std::array<Pending::Zone, 3>& offers, unsigned& plannedCount) {
@@ -15376,7 +15463,7 @@ void RollForwardOffers(void* game, int level, unsigned choiceCount, bool threeEx
     const unsigned progressed = NextOfferDepth();
     const int absoluteDepth = NextAbsoluteDepth();
     const bool waypointBoss = WaypointMilestone(absoluteDepth);
-    const bool marketFloor = level == 20 || absoluteDepth % 10 == 5;
+    const bool marketFloor = !waypointBoss && (level == 20 || absoluteDepth % 10 == 5);
     std::array<std::uint16_t, 2> primaryClasses{};
     // A natural boss normally replaces the set. The optional Summit events
     // keep it in its rolled slot so all three forward paths stay available on entry.
@@ -15496,7 +15583,7 @@ void OfferChoices(void* game, int level, const RunLayout* supplied) {
     if (!runPlayer || !runPlayer->pPath) {
         runError = "choice layout has no current run player"; return;
     }
-    const bool threeExits = ThreeForwardExits(zoneSlots[level].kind, NextAbsoluteDepth());
+    const bool threeExits = ThreeForwardExits(zoneSlots[level], NextAbsoluteDepth());
     const auto kind = zoneSlots[level].kind;
     const bool fixedExits = !blessingReturn && (kind == Pending::ZoneKind::Forge ||
         kind == Pending::ZoneKind::Armory || kind == Pending::ZoneKind::Imbue ||
@@ -16638,35 +16725,48 @@ void QueueAutomaticEntrance() {
     // Native chat framing: command NUL, recipient NUL, extension length zero.
     BYTE packet[5 + sizeof(kAutoEntranceCommand)] = {0x15, 1, 0};
     memcpy(packet + 3, kAutoEntranceCommand, sizeof(kAutoEntranceCommand) - 1);
-    if (!D2NET_SendPacket(sizeof(packet), 0, packet) &&
-        expected == AutoEntrance::Waiting) {
+    if (expected == AutoEntrance::Waiting) EntranceOnce(EntranceGate::Queue, "entrance.auto.queue");
+    else EntranceOnce(EntranceGate::Retry, "entrance.auto.retry");
+    const bool sent = D2NET_SendPacket(sizeof(packet), 0, packet) != 0;
+    if (sent) EntranceOnce(EntranceGate::Sent, "entrance.auto.sent");
+    else EntranceOnce(EntranceGate::SendFailed, "entrance.auto.send_failed");
+    if (!sent && expected == AutoEntrance::Waiting) {
         expected = AutoEntrance::Queued;
         autoEntrance.compare_exchange_strong(expected, AutoEntrance::Waiting);
     }
 }
 void RequestAutomaticEntrance() {
-    if (autoEntrance.load(std::memory_order_acquire) == AutoEntrance::Handled ||
-        !hookPairReady.load(std::memory_order_acquire) || !IsGameReady()) return;
+    const auto state = autoEntrance.load(std::memory_order_acquire);
+    EntranceOnce(EntranceGate::Enter, state == AutoEntrance::Handled ? "entrance.client.enter handled" :
+        state == AutoEntrance::Queued ? "entrance.client.enter queued" : "entrance.client.enter waiting");
+    if (state == AutoEntrance::Handled) return;
+    if (!hookPairReady.load(std::memory_order_acquire))
+        return EntranceOnce(EntranceGate::Hooks, "entrance.wait.hooks");
+    if (!IsGameReady()) return EntranceOnce(EntranceGate::Game, "entrance.wait.game");
     UnitAny* player = D2CLIENT_GetPlayerUnit();
-    if (!PortalArea(player, 1) || player->dwMode == PLAYER_MODE_DEATH ||
-        player->dwMode == PLAYER_MODE_DEAD) return;
+    if (!player) return EntranceOnce(EntranceGate::Player, "entrance.wait.player");
+    if (!PortalArea(player, 1)) return EntranceOnce(EntranceGate::Town, "entrance.wait.town");
+    if (player->dwMode == PLAYER_MODE_DEATH || player->dwMode == PLAYER_MODE_DEAD)
+        return EntranceOnce(EntranceGate::Death, "entrance.wait.dead");
     const auto* client = reinterpret_cast<const BYTE*>(GetModuleHandleA("D2Client.dll"));
-    if (!client) return;
+    if (!client) return EntranceOnce(EntranceGate::Client, "entrance.wait.client");
     // Pinned 1.13c client startup: check the absolute mode load and its zero branch.
     const BYTE tail[] = {0x33,0xff,0x3b,0xc3,0x75,0x17};
     const BYTE* site = client + 0x44cee;
     const auto* mode = reinterpret_cast<const DWORD*>(client + 0x11c394);
     DWORD operand = 0;
-    if (!Readable(site, 5 + sizeof(tail)) || !Readable(mode, sizeof(*mode))) return;
+    if (!Readable(site, 5 + sizeof(tail)) || !Readable(mode, sizeof(*mode)))
+        return EntranceOnce(EntranceGate::Memory, "entrance.wait.memory");
     memcpy(&operand, site + 1, sizeof(operand));
     constexpr wchar_t starterName[] = L"The Abyss - Level 1";
     const wchar_t* title = D2CLIENT_GetLevelName(20);
-    const bool eligible = site[0] == 0xa1 && operand == reinterpret_cast<DWORD>(mode) &&
-        !memcmp(site + 5, tail, sizeof(tail)) && *mode == 0 &&
-        Readable(title, sizeof(starterName)) && !memcmp(title, starterName, sizeof(starterName));
+    if (site[0] != 0xa1 || operand != reinterpret_cast<DWORD>(mode) || memcmp(site + 5, tail, sizeof(tail)))
+        return EntranceOnce(EntranceGate::Signature, "entrance.wait.signature");
+    if (*mode != 0) return EntranceOnce(EntranceGate::Mode, "entrance.wait.mode");
     // A live town player may precede client title/mode readiness. Do not
     // consume the one-shot request until its pinned client checks pass.
-    if (!eligible) return;
+    if (!Readable(title, sizeof(starterName)) || memcmp(title, starterName, sizeof(starterName)))
+        return EntranceOnce(EntranceGate::Title, "entrance.wait.title");
     QueueAutomaticEntrance();
 }
 bool PlayRunSound(UnitAny* player, int sound) {
@@ -17086,7 +17186,10 @@ void RestoreRoguelikeZones() {
     // Explicit exit can run before the frame callback. Never access a torn-down player.
     if (IsGameReady() && ObservationTelemetry::MatchesContext(runEpoch, runGame.load(), runPlayer))
         HandleRunDeath(true);
-    autoEntrance.store(AutoEntrance::Waiting, std::memory_order_release);
+    const auto previous = autoEntrance.exchange(AutoEntrance::Waiting, std::memory_order_acq_rel);
+    entranceGates.store(0);
+    WriteAbyssDetail(previous == AutoEntrance::Handled ? "entrance.exit.reset from=handled" :
+        previous == AutoEntrance::Queued ? "entrance.exit.reset from=queued" : "entrance.exit.reset from=waiting");
     RestoreRoguelikeZones(true);
 }
 // Physical rows can be reused. Reserve siblings before replacing any host;
@@ -17829,8 +17932,11 @@ void HandleRunDeath(bool exiting) {
             portalCleanup.dump() + "\n").c_str());
     if (!portalCleanup.value("ok", false)) AbyssTrace("reset.portal_cleanup_failed", player);
     RestoreRoguelikeZones(false);
-    if (reset && starter && portalCleanup.value("ok", false))
+    if (reset && starter && portalCleanup.value("ok", false)) {
         autoEntrance.store(AutoEntrance::Waiting, std::memory_order_release);
+        entranceGates.store(0);
+        AbyssTrace("entrance.death.reset", player);
+    }
     {
         std::lock_guard<std::mutex> lock(mutex);
         lastRunSnapshotStatus["death_reset"] = reset && inventoryReset && starter;

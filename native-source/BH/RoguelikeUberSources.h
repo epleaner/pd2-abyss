@@ -73,7 +73,7 @@ inline bool ClaimLast(unsigned& mask, unsigned index, unsigned count) noexcept {
 // construction of a subsequent invader fails. Never infer membership by class.
 struct Invaders {
     struct Member { std::uint32_t id; int actor; };
-    std::array<Member, 2 + RoguelikeInvaders::SquadSize(170)> members{};
+    std::array<Member, 2 + RoguelikeInvaders::MaxSquad> members{};
     unsigned count = 0, remaining = 0;
 
     bool Register(std::uint32_t id, int actor) noexcept {
