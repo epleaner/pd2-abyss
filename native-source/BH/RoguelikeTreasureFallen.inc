@@ -288,4 +288,5 @@ void AwardTreasureFallen(void* game, UnitAny* player, UnitAny* defender, int lev
     if (runError.empty() && RollChaseMaterial(chase, RoguelikeLoot::kMirrorOneIn, zone.absoluteDepth))
         DropChaseMaterial(game, player, defender, "llmr", chase());
     if (cleared) RollUberSource(game, player, defender, zone, RoguelikeUberSources::Fallen);
+    DropRespecReward(game, player, defender, zone, true);
 }

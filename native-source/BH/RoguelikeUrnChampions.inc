@@ -115,4 +115,5 @@ void AwardUrnChampionInfusion(void* game, UnitAny* player, UnitAny* defender, in
         if (drop.value("cleanup_uncertain", false)) runDropError += "; cleanup uncertain";
     } else pack->infusionBit = 1u << index;
     if (cleared) RollUberSource(game, player, defender, zone, RoguelikeUberSources::Urns);
+    if (!drop.value("cleanup_uncertain", false)) DropRespecReward(game, player, defender, zone, true);
 }

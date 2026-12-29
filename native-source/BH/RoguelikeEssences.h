@@ -17,16 +17,17 @@ constexpr unsigned Mask(std::uint32_t code) {
         if (code == Code(i)) return 1u << i;
     return 0;
 }
-constexpr const char* BossCode(int selected, int actual, int absoluteDepth, unsigned roll) {
-    if (selected != actual || absoluteDepth < RoguelikeBosses::ActBossMinimum(actual) ||
-        roll >= RoguelikeLoot::DepthReward(15, absoluteDepth, 100))
-        return nullptr;
-    switch (actual) {
+constexpr bool TokenDrop(int monster, unsigned roll) {
+    return RoguelikeBosses::FinaleBit(monster) && roll < 50;
+}
+constexpr bool EventDrop(unsigned roll) { return roll < 25; }
+constexpr const char* BossCode(int monster, unsigned draw) {
+    switch (monster) {
     case 156: case 211: return kCodes[0];
     case 242: return kCodes[1];
     case 243: return kCodes[2];
     case 544: return kCodes[3];
-    default: return nullptr;
+    default: return kCodes[draw % kCodes.size()];
     }
 }
 // The loaded checkpoint retains these fields, unlike tick counts and unit GUIDs.

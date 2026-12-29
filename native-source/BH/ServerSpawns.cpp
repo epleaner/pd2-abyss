@@ -10186,6 +10186,35 @@ bool RefreshMarketInventory(void* game, const std::array<int, 4>& classes) {
     return true;
 }
 
+void DropRespecReward(void* game, UnitAny* player, UnitAny* monster, ZoneSlot& zone,
+    bool event = false) {
+    if (zone.replayCombat || zone.bossRewardsPaid || !runError.empty()) return;
+    const int id = monster->dwTxtFileNo;
+    std::minstd_rand random(GetTickCount() ^ (monster->dwUnitId * 2654435761u) ^ 0x632b147du);
+    std::uniform_int_distribution<unsigned> percent(0, 99);
+    const unsigned roll = percent(random);
+    if (event && !RoguelikeEssences::EventDrop(roll)) return;
+    const int itemLevel = RoguelikeLoot::RewardItemLevel(
+        zone.configuredRow.wMonLvl[0], zone.depth, zone.testOnly);
+    const char* code = RoguelikeEssences::BossCode(id, random());
+    UnitAny* item = nullptr;
+    json result = DropRunMisc(game, player, monster, itemLevel, random(), code, nullptr, &item);
+    if (result.value("ok", false) && D2COMMON_GetUnitStat(item, STAT_AMMOQUANTITY, 0) != 1) {
+        setNativeItemStat(item, STAT_AMMOQUANTITY, 1, 0);
+        if (D2COMMON_GetUnitStat(item, STAT_AMMOQUANTITY, 0) != 1) {
+            result = Failure("essence did not retain quantity one");
+            result["cleanup_uncertain"] = !RemoveRolledItem(game, player, item);
+        }
+    }
+    if (!result.value("ok", false)) ReportRunDropFailure(game, player, result);
+    zone.bossEssence = {{"boss_id", monster->dwUnitId}, {"class_id", id}, {"roll", roll},
+        {"code", std::string(code, 3)}, {"result", std::move(result)}};
+    if (!event && runError.empty() && RoguelikeEssences::TokenDrop(id, roll)) {
+        json token = DropRunMisc(game, player, monster, itemLevel, random(), "toa ");
+        if (!token.value("ok", false)) ReportRunDropFailure(game, player, token);
+        zone.bossEssence["token"] = std::move(token);
+    }
+}
 #include "RoguelikeUberSources.inc"
 #include "RoguelikeUrnChampions.inc"
 #include "RoguelikeArmoryLoot.inc"
@@ -10518,7 +10547,9 @@ bool RollHireAffixes(UnitAny* item, HireConstruction& request) {
     };
     auto previous = total();
     if (previous < 0) return false;
-    for (unsigned i = 0; i < HireAffixCount(request.depth, IsHero(monster)); ++i) {
+    const bool hero = IsHero(monster);
+    const auto count = HireAffixCount(request.depth, hero, item->pItemData->dwQuality);
+    for (unsigned i = 0; i < count; ++i) {
         const bool suffix = i % 2 != 0;
         const auto* start = suffix ? table->pMagicSuffix : table->pMagicPrefix;
         const auto* end = suffix ? table->pMagicPrefix : table->pAutoMagic;
@@ -10531,7 +10562,11 @@ bool RollHireAffixes(UnitAny* item, HireConstruction& request) {
         for (auto& mod : row.hMods) {
             if (mod.dwProp == 0xffffffff) break;
             if (mod.dwMin < 0 || mod.dwMax < mod.dwMin || mod.dwMax > 1000) return false;
-            mod.dwMin = HireRollFloor(mod.dwMin, mod.dwMax, request.depth);
+            if (hero) mod.dwMin = HireRollFloor(mod.dwMin, mod.dwMax, request.depth);
+            else {
+                mod.dwMin = MercRollLimit(mod.dwMin);
+                mod.dwMax = MercRollLimit(mod.dwMax);
+            }
         }
         // All selected properties are positive and additive, including the
         // second enhanced damage and attack rating rolls on physical weapons.
@@ -10727,7 +10762,7 @@ bool LimitHireResistances(UnitAny* monster) {
 bool EquipInvader(void* game, UnitAny* monster, int depth, json& observation) {
     using namespace RoguelikeInvaders;
     const auto* company = CompanyFor(monster->dwTxtFileNo);
-    const auto kit = company ? HireGear(depth) : HeroGear(monster->dwTxtFileNo, depth);
+    const auto kit = company ? HireGear(*company, depth) : HeroGear(monster->dwTxtFileNo, depth);
     if (!kit.level) return false;
     const BYTE* image = reinterpret_cast<const BYTE*>(GetModuleHandleA("D2Game.dll"));
     if (!image) return false;
@@ -10790,6 +10825,17 @@ bool EquipInvader(void* game, UnitAny* monster, int depth, json& observation) {
         if (depth >= 80 && !ReadHireGear(item, request, gear.back())) {
             observation["gear_error"] = "hostile hireling modifier or identity readback failed";
             observation["failed_slot"] = piece.slot;
+            return false;
+        }
+    }
+    // Rogue passives change velocity as skills and equipment settle.
+    if (company) {
+        constexpr int velocity = 67;
+        const int base = D2COMMON_GetBaseStatSigned(monster, velocity, 0);
+        const int total = static_cast<int>(D2COMMON_GetUnitStat(monster, velocity, 0));
+        setNativeItemStat(monster, velocity, base - total - 60, 0);
+        if (static_cast<int>(D2COMMON_GetUnitStat(monster, velocity, 0)) != -60) {
+            observation["gear_error"] = "equipped mercenary speed readback failed";
             return false;
         }
     }
@@ -10889,6 +10935,7 @@ void SpawnInvaders(void* game, UnitAny* player, int level, ZoneSlot& zone) {
             if (zone.testOnly) {
                 observed["level"] = D2COMMON_GetUnitStat(unit, STAT_LEVEL, 0);
                 observed["max_hp_raw"] = D2COMMON_GetUnitStat(unit, STAT_MAXHP, 0);
+                if (company) observed["velocity_percent"] = int(D2COMMON_GetUnitStat(unit, 67, 0));
             }
         }
         if (!complete) report["error"] = result.value("error", std::string("invader identity or census incomplete"));
@@ -14309,6 +14356,141 @@ void SettleRunAfterArrival(void* game, UnitAny* player) {
         runStarterSettled.store(true, std::memory_order_release);
     if (runResume.active) ContinueRunResume(game, player);
 }
+// Client animation can start without a server effect. Keep only edges and
+// bounded samples, never a unit pointer or a character name, across threads.
+enum class CloakEvent { None, Attempt, Applied, During, Ended, After, Unconfirmed, Timeout };
+struct CloakWatch {
+    bool casting = false, active = false, pending = false, during = false, ended = false;
+    ULONGLONG since = 0;
+    CloakEvent Observe(ULONGLONG now, bool cast, bool state) {
+        const bool attempt = cast && !casting;
+        const bool applied = state && !active;
+        const bool expired = active && !state;
+        casting = cast;
+        active = state;
+        if (applied || (attempt && !state)) {
+            pending = true;
+            during = ended = false;
+            since = now;
+            return applied ? CloakEvent::Applied : CloakEvent::Attempt;
+        }
+        if (attempt) return CloakEvent::Attempt; // Recast during the existing effect.
+        if (!pending) return CloakEvent::None;
+        const auto elapsed = now - since;
+        if (ended && elapsed >= 1000) {
+            pending = false;
+            return CloakEvent::After;
+        }
+        if (state && elapsed >= 8000) {
+            pending = false;
+            return CloakEvent::Timeout;
+        }
+        if (state && !during && elapsed >= 2000) {
+            during = true;
+            return CloakEvent::During;
+        }
+        if (expired) {
+            ended = true;
+            since = now;
+            return CloakEvent::Ended;
+        }
+        if (!state && !ended && elapsed >= 2000) {
+            pending = false;
+            return CloakEvent::Unconfirmed;
+        }
+        return CloakEvent::None;
+    }
+};
+std::atomic<CloakEvent> cloakRequest{CloakEvent::None};
+void RequestCloakTrace() {
+    static CloakWatch watch;
+    UnitAny* player = runGame.load() && IsGameReady() ? D2CLIENT_GetPlayerUnit() : nullptr;
+    if (!player || runStage.load() < 13) {
+        watch = {};
+        cloakRequest.store(CloakEvent::None);
+        return;
+    }
+    bool cast = false;
+    if (player->dwMode == PLAYER_MODE_CAST && player->pInfo) {
+        // Same authenticated used-skill accessor as the aura path. A selected
+        // right skill alone does not identify a quick cast.
+        static const auto used = []() -> AuraGetUsedSkill {
+            HMODULE common = GetModuleHandleA("D2Common.dll");
+            if (!common) return nullptr;
+            auto get = reinterpret_cast<AuraGetUsedSkill>(GetProcAddress(common, MAKEINTRESOURCEA(10511)));
+            auto set = reinterpret_cast<AuraSetUsedSkill>(GetProcAddress(common, MAKEINTRESOURCEA(11103)));
+            return RunAuraSkillAccessorsMatch(get, set) ? get : nullptr;
+        }();
+        Skill* skill = used ? used(player) : nullptr;
+        cast = skill && skill->pSkillInfo && skill->pSkillInfo->wSkillId == 264;
+    }
+    const auto event = watch.Observe(GetTickCount64(), cast, D2COMMON_GetUnitState(player, 153) != 0);
+    if (event == CloakEvent::None) return;
+    cloakRequest.store(event);
+    BYTE packet[16] = {0x15, 1, 0};
+    memcpy(packet + 3, "run timers", 10);
+    if (!D2NET_SendPacket(sizeof(packet), 0, packet)) cloakRequest.store(CloakEvent::None);
+}
+void CaptureCloakTrace(void* game, UnitAny* player) {
+    if (!game || game != runGame.load() || !player || player != runPlayer ||
+        !PortalArea(player, runStage.load())) return;
+    const auto event = cloakRequest.exchange(CloakEvent::None);
+    if (event == CloakEvent::None) return;
+    constexpr const char* labels[] = {"", "cloak.attempt", "cloak.applied", "cloak.during",
+        "cloak.ended", "cloak.after", "cloak.unconfirmed", "cloak.timeout"};
+    int rank = -1;
+    Skill* skill = player->pInfo ? player->pInfo->pFirstSkill : nullptr;
+    for (int i = 0; skill && i < 128; ++i, skill = skill->pNextSkill) {
+        if (!Readable(skill, sizeof(Skill)) || !Readable(skill->pSkillInfo, sizeof(SkillsTxt))) break;
+        if (skill->pSkillInfo->wSkillId == 264) {
+            rank = D2COMMON_GetSkillLevel(player, skill, TRUE);
+            break;
+        }
+    }
+    struct Group {
+        int count = 0, cloaked = 0, attacking = 0;
+        int type = -1, defense = -1, armorPct = 0;
+    } groups[2];
+    unsigned visited = 0;
+    Room1* home = player->pPath->pRoom1;
+    const DWORD neighbors = home->dwRoomsNear <= 64 &&
+        Readable(home->pRoomsNear, home->dwRoomsNear * sizeof(Room1*)) ? home->dwRoomsNear : 0;
+    for (DWORD i = 0; i <= neighbors && visited < 256; ++i) {
+        Room1* room = i ? home->pRoomsNear[i - 1] : home;
+        if ((i && room == home) || !Readable(room, sizeof(Room1))) continue;
+        for (UnitAny* unit = room->pUnitFirst; unit && visited < 256; unit = unit->pRoomNext) {
+            ++visited;
+            if (!Readable(unit, sizeof(UnitAny))) break;
+            if (unit->dwType != UNIT_MONSTER || unit->dwMode == NPC_MODE_DEATH ||
+                unit->dwMode == NPC_MODE_DEAD || !Readable(unit->pPath, sizeof(Path))) continue;
+            const int dx = int(unit->pPath->xPos) - player->pPath->xPos;
+            const int dy = int(unit->pPath->yPos) - player->pPath->yPos;
+            if (abs(dx) > 30 || abs(dy) > 30 || dx*dx + dy*dy > 900 ||
+                !ServerSpawns::IsRunHostile(unit)) continue;
+            const auto* data = unit->pMonsterData;
+            auto& group = groups[data->fBoss || data->fChamp || data->fMinion];
+            ++group.count;
+            group.cloaked += D2COMMON_GetUnitState(unit, 156) != 0;
+            group.attacking += unit->dwMode == NPC_MODE_ATTACK1 || unit->dwMode == NPC_MODE_ATTACK2;
+            if (group.type < 0) {
+                group.type = int(unit->dwTxtFileNo);
+                group.defense = int(D2COMMON_GetUnitStat(unit, STAT_DEFENSE, 0));
+                group.armorPct = int(D2COMMON_GetUnitStat(unit, 171, 0));
+            }
+        }
+    }
+    char detail[225];
+    snprintf(detail, sizeof(detail),
+        "rank=%d state153=%d mana=%d delay=%d def31=%d pct16=%d capped=%d "
+        "normal/exceptional=n,state156,atk,sampleClass,def31,pct171 %d,%d,%d,%d,%d,%d/%d,%d,%d,%d,%d,%d",
+        rank, int(D2COMMON_GetUnitState(player, 153) != 0),
+        int(D2COMMON_GetUnitStat(player, STAT_MANA, 0)) >> 8,
+        int(D2COMMON_GetUnitState(player, 121) != 0), int(D2COMMON_GetUnitStat(player, STAT_DEFENSE, 0)),
+        int(D2COMMON_GetUnitStat(player, 16, 0)), int(visited == 256),
+        groups[0].count, groups[0].cloaked, groups[0].attacking, groups[0].type, groups[0].defense, groups[0].armorPct,
+        groups[1].count, groups[1].cloaked, groups[1].attacking, groups[1].type, groups[1].defense, groups[1].armorPct);
+    AbyssTrace(labels[static_cast<unsigned>(event)], player, detail, false);
+}
 // S14 Skills.txt aurastate IDs. Only expiring lists count: passive and
 // equipment-granted auras have no player-facing countdown.
 struct TimedBuff { DWORD state; const wchar_t* label; };
@@ -14422,6 +14604,7 @@ int __fastcall ChatHook(void* game, UnitAny* player, BYTE* packet, int size) {
         return 0;
     }
     if (command == "run timers") {
+        if (cloakRequest.load() != CloakEvent::None) CaptureCloakTrace(game, player);
         CaptureBuffTimers(game, player);
         return 0;
     }
@@ -16074,30 +16257,6 @@ KillLootClaim ClaimKillLoot(DWORD unitId) {
     }
     return KillLootClaim::Full;
 }
-void RollBossEssence(void* game, UnitAny* player, UnitAny* boss, int level, int itemLevel) {
-    auto& zone = zoneSlots[level];
-    const int actual = static_cast<int>(boss->dwTxtFileNo);
-    if (zone.bossRewardsPaid || !RoguelikeBosses::ActBossMinimum(actual) ||
-        (actual != zone.selectedClassId && !zone.bossFormation.Extras())) return;
-    auto random = RoguelikeEssences::Random(runCharacterName, level, zone.absoluteDepth, actual);
-    const unsigned roll = random() % 100;
-    // Only the final defeated member rolls an essence.
-    const char* code = RoguelikeEssences::BossCode(actual, actual, zone.absoluteDepth, roll);
-    zone.bossEssence = {{"boss_id", boss->dwUnitId}, {"class_id", actual}, {"roll", roll}};
-    if (!code) return;
-    UnitAny* item = nullptr;
-    json result = DropRunMisc(game, player, boss, itemLevel, random(), code, nullptr, &item);
-    if (result.value("ok", false) && D2COMMON_GetUnitStat(item, STAT_AMMOQUANTITY, 0) != 1) {
-        setNativeItemStat(item, STAT_AMMOQUANTITY, 1, 0);
-        if (D2COMMON_GetUnitStat(item, STAT_AMMOQUANTITY, 0) != 1) {
-            result = Failure("boss essence did not retain quantity one");
-            result["cleanup_uncertain"] = !RemoveRolledItem(game, player, item);
-        }
-    }
-    if (!result.value("ok", false)) ReportRunDropFailure(game, player, result);
-    zone.bossEssence["code"] = std::string(code, 3);
-    zone.bossEssence["result"] = std::move(result);
-}
 void DropBossReward(void* game, UnitAny* player, UnitAny* boss, int itemLevel, ZoneSlot& zone) {
     // A partially cleared encounter can respawn its primary on resume.
     if (zone.bossRewardsPaid) return;
@@ -16215,6 +16374,8 @@ bool RecordBossDefeat(void* game, UnitAny* defender, int level) {
         ActivateWaypoint(level);
     if (previous != defeats.defeated && !sourceZone.replayCombat && runEncounters[level] == 2) {
         sourceZone.killedHostile = true; // Includes recovered native death sweeps.
+        DropRespecReward(game, runPlayer, defender, sourceZone);
+        if (!runError.empty()) return false;
         RollUberSource(game, runPlayer, defender, sourceZone,
             RoguelikeUberSources::BossKill(defender->dwTxtFileNo));
         if (!runError.empty()) return false;
@@ -16235,7 +16396,6 @@ void AwardRecoveredFinale(void* game, UnitAny* boss, int level) {
     const int itemLevel = RoguelikeLoot::RewardItemLevel(
         zone.configuredRow.wMonLvl[0], zone.depth, zone.testOnly);
     RollBossTalisman(game, runPlayer, boss, zone.absoluteDepth);
-    if (runError.empty()) RollBossEssence(game, runPlayer, boss, level, itemLevel);
     if (runError.empty()) DropBossReward(game, runPlayer, boss, itemLevel, zone);
 }
 
@@ -16364,6 +16524,10 @@ void OnNaturalKill(void* game, UnitAny* defender) {
         return;
     }
     auto& combat = zoneSlots[level];
+    if (combat.kind == Pending::ZoneKind::Monster && DesignatedBossDrop(level, defender)) {
+        DropRespecReward(game, runPlayer, defender, combat);
+        if (!runError.empty()) return;
+    }
     if (combat.kind == Pending::ZoneKind::Monster && combat.sourceInvaders.count) {
         const auto reward = combat.sourceInvaders.Claim(defender->dwUnitId, defender->dwTxtFileNo);
         if (reward.code) RollUberSource(game, runPlayer, defender, combat, reward);
@@ -16381,8 +16545,6 @@ void OnNaturalKill(void* game, UnitAny* defender) {
     DropMonsterLoot(game, runPlayer, defender, itemLevel, level, designatedBoss);
     if (!runError.empty()) return;
     if (BossZone(zoneSlots[level].kind) && designatedBoss) {
-        RollBossEssence(game, runPlayer, defender, level, itemLevel);
-        if (!runError.empty()) return;
         DropBossReward(game, runPlayer, defender, itemLevel, zoneSlots[level]);
     }
     if (!runError.empty()) return;
@@ -16939,6 +17101,7 @@ void CloseDistantStash(int level) {
     D2CLIENT_SetUIVar(UI_STASH, 1, 0);
 }
 void SettleRunFrame() {
+    RequestCloakTrace();
     RequestAutomaticEntrance();
     PlayAbyssEntryVoice();
     if (const int sound = pendingPortalSound.exchange(0))

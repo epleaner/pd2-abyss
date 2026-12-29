@@ -19,21 +19,23 @@ struct HeroPiece {
     int row = -1;
     const char* name = nullptr;
     unsigned sockets = 0;
-    constexpr int Quality(int ordinary) const { return sockets ? 2 : name ? 7 : ordinary; }
+    bool rare = false;
+    constexpr int Quality(int ordinary) const { return sockets ? 2 : name ? 7 : rare ? 6 : ordinary; }
 };
 // Each company owns consecutive hostile variants, never a follower or map boss.
 struct Company {
     StockClass monster;
     const wchar_t* name;
     int variants;
+    const char* weapon;
 };
 // Compiled S14 ordinals, not the discontinuous source hcIdx column.
 inline constexpr Company companies[] = {
-    {{1283, 35}, L"Rogues", 3},
-    {{1286, 36}, L"Desert Guards", 3},
-    {{1289, 28}, L"Iron Wolves", 3},
-    {{1292, 28}, L"Ascendants", 2},
-    {{1294, 36}, L"Barbarians", 2},
+    {{1283, 35}, L"Rogues", 3, "6l7"},
+    {{1286, 36}, L"Desert Guards", 3, "7sr"},
+    {{1289, 28}, L"Iron Wolves", 3, "7bw"},
+    {{1292, 28}, L"Ascendants", 2, "7bw"},
+    {{1294, 36}, L"Barbarians", 2, "7bs"},
 };
 constexpr const Company* CompanyFor(int id) {
     for (const auto& company : companies)
@@ -132,11 +134,18 @@ constexpr HeroKit Outfit(int monster, int depth, const char* weapon,
     return kit;
 }
 
-// Keep the native aura carrier, not player weapons (Arioc's ignores defense)
-// or armor sets stacked on top of the ordinary monster depth curve.
-constexpr HeroKit HireGear(int depth) {
+// The aura helm comes first and the weapon last. Promote in the same
+// order, never reaching player uniques (notably Arioc's ignore-defense).
+constexpr HeroKit HireGear(const Company& company, int depth) {
     if (depth < 80) return {};
-    return {depth < 99 ? depth : 99, 4, {{"uhm", 1}}};
+    HeroKit kit{depth < 99 ? depth : 99, 4, {
+        {"uhm", 1}, {"utp", 3}, {"uhc", 8}, {"uhb", 9}, {"uhg", 10}, {company.weapon, 4},
+    }};
+    for (int i = 0; i < 6; ++i) {
+        if (depth < 80 + 10 * i) kit.pieces[i] = {};
+        else kit.pieces[i].rare = depth >= 140 + 10 * i;
+    }
+    return kit;
 }
 
 constexpr HeroKit HeroGear(int monster, int depth) {
@@ -184,17 +193,19 @@ constexpr HireMods HireAffixes(int monster, int slot, int depth) {
     case 1: return {{150, 331, caster ? 351 : 915, 264, caster ? 410 : 961, 798}};
     case 3: return {{150, 318, caster ? 390 : 761, caster ? 818 : 264, 325, 797}};
     case 10: return {{caster ? 370 : 961, caster ? 817 : 170, 150, 386, caster ? 409 : 921, 358}};
-    case 9: return {{150, 396, caster ? 351 : 355, 989, caster ? 370 : 374, 254}};
+    case 9: return {{150, IsHero(monster) ? 396 : 264, caster ? 351 : 355, 989, caster ? 370 : 374, 254}};
     case 8: return {{150, 318, caster ? 390 : 392, caster ? 817 : 264, caster ? 410 : 412, 798}};
     default: return {};
     }
 }
-constexpr unsigned HireAffixCount(int depth, bool hero) {
+constexpr unsigned HireAffixCount(int depth, bool hero, int quality) {
     if (depth < 80) return 0;
-    if (!hero) return 2;
+    if (!hero) return quality == 6 ? 3 : 2;
     if (depth < 90) return 3;
     return depth >= 105 ? 6 : 3 + (depth - 90) / 5;
 }
+// Cap each merc property independently, including multi-stat affixes.
+constexpr int MercRollLimit(int value) { return value > 10 ? 10 : value; }
 constexpr int HireRollFloor(int low, int high, int depth) {
     return depth <= 80 ? low : depth >= 109 ? high : low + (high - low) * (depth - 80) / 29;
 }

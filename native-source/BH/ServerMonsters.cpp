@@ -623,11 +623,6 @@ bool ScaleMonsterLevel(UnitAny* unit, int level, int runDepth, int lifeBP) {
             nativeLevel, level, nativeHp, nativeMax, scaled)) return false;
     if (runDepth > 50 && RoguelikeInvaders::IsHero(unit->dwTxtFileNo))
         RoguelikeMonsterScaling::RaiseLifeFloor(scaled, level * level);
-    if (RoguelikeInvaders::CompanyFor(unit->dwTxtFileNo)) {
-        constexpr int velocityPercent = 67;
-        gSetter(unit, velocityPercent, -60, 0);
-        if (static_cast<int>(gGetter(unit, velocityPercent, 0)) != -60) return false;
-    }
     const int bonus = RoguelikeMonsterScaling::LifeBonusBP(runDepth);
     scaled.maximumRaw = RoguelikeMonsterScaling::BoostRaw(scaled.maximumRaw, bonus);
     scaled.currentRaw = RoguelikeMonsterScaling::BoostRaw(scaled.currentRaw, bonus);
