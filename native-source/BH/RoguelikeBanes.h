@@ -2,11 +2,31 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cwchar>
 #include <random>
 #include <string>
 #include <vector>
 
 namespace RoguelikeBanes {
+inline void ShowOwner(wchar_t* name, std::size_t capacity, const char* owner) {
+    if (!*name || !*owner) return;
+    wchar_t prefix[19]{};
+    std::size_t n = 0;
+    while (n < 16 && owner[n]) {
+        if (owner[n] < 32 || owner[n] > 126) return;
+        prefix[n] = owner[n];
+        ++n;
+    }
+    if (n == 16) return;
+    prefix[n++] = L'\'';
+    if (std::wcsstr(name, prefix)) return;
+    if (prefix[n - 2] != L's' && prefix[n - 2] != L'S') prefix[n++] = L's';
+    prefix[n++] = L' ';
+    const auto length = std::wcslen(name);
+    if (length + n >= capacity) return;
+    std::wmemmove(name + n, name, length + 1);
+    std::wmemcpy(name, prefix, n);
+}
 struct BaneGear {
     std::string code;
     int quality = 0;

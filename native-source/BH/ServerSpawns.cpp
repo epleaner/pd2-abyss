@@ -2437,6 +2437,16 @@ bool InstallChoiceNames(std::string& error) {
         error = "unrecognized S14 overlay renderer"; return false;
     }
     originalBaneAura = client + 0x6B143;
+    const BYTE overlays[] = {0x55,0x8b,0xec,0x83,0xe4,0xf8,0x83,0xec,0x64};
+    const BYTE receiveState[] = {0x55,0x8b,0x6c,0x24,0x08,0x56,0x8b,0xf0,0x85,0xf6};
+    if (!Readable(client + 0x6AEE0, sizeof(overlays)) ||
+        memcmp(client + 0x6AEE0, overlays, sizeof(overlays)) ||
+        !Readable(client + 0x73760, sizeof(receiveState)) ||
+        memcmp(client + 0x73760, receiveState, sizeof(receiveState))) {
+        error = "unrecognized S14 state overlay handler"; return false;
+    }
+    originalDrawOverlays = reinterpret_cast<DrawOverlays>(client + 0x6AEE0);
+    applyClientState = client + 0x73760;
     originalUnitName = getter;
     if (DetourTransactionBegin() != NO_ERROR) {
         error = "cannot begin client name detour"; return false;
@@ -2473,6 +2483,7 @@ bool InstallChoiceNames(std::string& error) {
         DetourAttach(&originalUnitName, reinterpret_cast<void*>(UnitNameHook)) != NO_ERROR ||
         (originalBaneBar && DetourAttach(&originalBaneBar, reinterpret_cast<void*>(BaneBarName)) != NO_ERROR) ||
         DetourAttach(&originalBaneAura, reinterpret_cast<void*>(BaneAuraDraw)) != NO_ERROR ||
+        DetourAttach(reinterpret_cast<void**>(&originalDrawOverlays), reinterpret_cast<void*>(DrawBaneOverlays)) != NO_ERROR ||
         DetourAttach(&originalNpcActions, reinterpret_cast<void*>(NpcActionsHook)) != NO_ERROR ||
         DetourAttach(&originalMarketCaption, reinterpret_cast<void*>(MarketCaptionHook)) != NO_ERROR ||
         DetourAttach(reinterpret_cast<void**>(&originalMapAreaCheck),
@@ -17136,7 +17147,10 @@ void DrawBaneDetails() {
     const DWORD font = D2WIN_SetTextSize(6);
     DWORD width = 0, file = 0;
     D2WIN_GetTextWidthFileNo(detail, &width, &file);
-    D2WIN_DrawText(detail, (int(*p_D2CLIENT_ScreenSizeX) - int(width)) / 2, baseline, Grey, 0);
+    const int screen = int(*p_D2CLIENT_ScreenSizeX);
+    const DWORD covered = *p_D2CLIENT_ScreenCovered;
+    const int center = covered == 1 ? screen / 4 : covered == 2 ? screen * 3 / 4 : screen / 2;
+    D2WIN_DrawText(detail, center - int(width) / 2, baseline, Grey, 0);
     D2WIN_SetTextSize(font);
 }
 void DrawBuffTimers(const std::string& directory) {

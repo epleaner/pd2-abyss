@@ -46,6 +46,7 @@ namespace ServerSpawns {
     unsigned TooltipRunDepth();
     const BYTE* __fastcall CreationSlot(const CharStatsTxt* row, unsigned index);
 }
+#include "RoguelikeBanes.h"
 #include "RoguelikeImbuePanel.inc"
 namespace {
     Patch* gameLoop = nullptr;
@@ -108,6 +109,12 @@ namespace {
         const ItemsTxt* text = D2COMMON_GetItemText(item->dwTxtFileNo);
         if (!text || !item->pItemData) return;
         Item::ItemNamePatch(name, item, size);
+        // S14 omits the owner on some qualities and filters can replace
+        // the stock string. Restore it only on visible personalized items.
+        if (item->pItemData->dwFlags & 0x01000000u) {
+            const auto* owner = reinterpret_cast<const char*>(item->pItemData) + 0x4a;
+            RoguelikeBanes::ShowOwner(name, size < 128 ? size : 128, owner);
+        }
         const char* code = text->szCode;
         const bool normalTome = RoguelikeDepthMagic::TomeIdentity(
             item->pItemData->dwQuality, code);

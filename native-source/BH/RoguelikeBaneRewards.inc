@@ -165,12 +165,11 @@ json DropBaneEquipment(void* game, UnitAny* player, UnitAny* monster,
             if (const char* reason = create()) return reject(reason);
         }
     }
-    if (base.bNameable) {
-        // S14 saves 7-bit characters at +0x4a, not the toolkit member at +0x48.
-        auto* name = reinterpret_cast<char*>(item->pItemData) + 0x4a;
-        memcpy(name, memory.name.c_str(), memory.name.size() + 1);
-        item->pItemData->dwFlags |= 0x01000000u;
-    }
+    // Nameable governs the quest service, not the extended item save field.
+    // All equipment here is non-compact, including rings and amulets.
+    auto* name = reinterpret_cast<char*>(item->pItemData) + 0x4a;
+    memcpy(name, memory.name.c_str(), memory.name.size() + 1);
+    item->pItemData->dwFlags |= 0x01000000u;
     if (reward.setId >= 0 && static_cast<size_t>(reward.setId) < runSetPieces.size())
         runSetPieces.set(reward.setId);
     return {{"ok", true}};

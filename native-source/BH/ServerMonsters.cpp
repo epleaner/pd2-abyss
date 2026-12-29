@@ -2127,19 +2127,6 @@ json Execute(void* game, UnitAny* serverPlayer, const Request& request) {
             return partial("empty-room encounter combat stats could not be scaled");
         if (request.encounterLevel)
             ServerSpawns::ApplyStockMapMonster(game, unit, level);
-        if (request.bane) {
-            // S14 fullsetgeneric is solely the animated aura_fanatic overlay.
-            // Replicate the visual state without a skill or stat modifiers.
-            constexpr int state = 175;
-            using Toggle = void (__stdcall*)(UnitAny*, int, BOOL);
-            const auto common = GetModuleHandleA("D2Common.dll");
-            const auto toggle = reinterpret_cast<Toggle>(GetProcAddress(common, MAKEINTRESOURCEA(10945)));
-            const auto gfx = reinterpret_cast<Toggle>(GetProcAddress(common, MAKEINTRESOURCEA(11039)));
-            if (toggle && gfx) {
-                toggle(unit, state, TRUE);
-                gfx(unit, state, TRUE);
-            }
-        }
         if ((request.urnPack || request.fortifiedPack) && enemy.rank == Rank::Normal)
             unit->pMonsterData->fMinion = 1;
         if (enemy.rank == Rank::Unique) {

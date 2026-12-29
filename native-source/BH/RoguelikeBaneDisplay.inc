@@ -64,15 +64,38 @@ __declspec(naked) void BaneBarName() {
         jmp dword ptr [originalBaneBar]
     }
 }
+// A distant spawn may not have a client unit when the server sends states.
+// Use the stock receive-state handler once per live client unit. It owns
+// fullsetgeneric's overlay selection, timing, and teardown.
+using DrawOverlays = void (__stdcall*)(UnitAny*, DWORD, DWORD, DWORD, DWORD, DWORD);
+DrawOverlays originalDrawOverlays = nullptr;
+void* applyClientState = nullptr;
+bool IsDisplayedBane(DWORD id) {
+    if (!id || !haveBaneLabels.load()) return false;
+    std::lock_guard<std::mutex> guard(baneLabelMutex);
+    for (const auto& label : baneLabels) if (label.id == id) return true;
+    return false;
+}
+void __stdcall DrawBaneOverlays(UnitAny* unit, DWORD light, DWORD before,
+    DWORD x, DWORD y, DWORD offset) {
+    if (before && unit && unit->dwType == UNIT_MONSTER && unit->pGfxInfo &&
+        unit->dwMode != 0 && unit->dwMode != 12 && IsDisplayedBane(unit->dwUnitId) &&
+        !D2COMMON_GetUnitState(unit, 175)) {
+        __asm {
+            push 175
+            mov eax, unit
+            call dword ptr [applyClientState]
+        }
+    }
+    originalDrawOverlays(unit, light, before, x, y, offset);
+}
 // S14 overlay draw: the cell context carries the overlay index at +0x14.
 // Supply a private translation only for this unit's AuraFanatic draw.
 void* originalBaneAura = nullptr;
 void __fastcall TintBaneAura(UnitAny* owner, DWORD* draw) {
     if (!haveBaneLabels.load() || owner->dwType != UNIT_MONSTER ||
         reinterpret_cast<const DWORD*>(draw[0])[5] != 25) return;
-    std::lock_guard<std::mutex> guard(baneLabelMutex);
-    for (const auto& label : baneLabels) {
-        if (!label.id || label.id != owner->dwUnitId) continue;
+    if (IsDisplayedBane(owner->dwUnitId)) {
         // Deep blood: AuraFanatic indices grouped by their nearest Act I
         // shade, not index order. v = min(luma / 165, 1)^1.15; RGB = (182v, 5v³, 5v²).
         static constexpr auto blood = [] {
