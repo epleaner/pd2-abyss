@@ -13178,9 +13178,14 @@ bool SaveRunSnapshot(void* game, UnitAny* player, std::string& error, bool liveS
         {"starter_settled", runStarterSettled.load(std::memory_order_acquire)},
         {"set_pieces", SavedSetPieces()}, {"edges", json::array()}};
     if (waypointDepth) {
-        if (to != 20 && zoneSlots[to].waypointBoss && runCleared[to] &&
-            zoneSlots[to].absoluteDepth == waypointDepth)
+        if (to != 20 && zoneSlots[to].waypointBoss &&
+            zoneSlots[to].absoluteDepth == waypointDepth && (runCleared[to] || waypointZone.is_null())) {
+            // The boss can die before its adds. Only the death destination is
+            // cleared; the living route still requires the remaining kills.
             waypointZone = edge.at("zone");
+            waypointZone["cleared"] = true;
+            waypointZone["replay_combat"] = false;
+        }
         snapshot["waypoint"] = waypointZone;
         snapshot["waypoint_pending"] = false;
         snapshot["waypoint_corpse"] = ServerSpawns::HasWaypointCorpse(player);
@@ -13235,12 +13240,15 @@ bool WriteRunSnapshot(const std::string& path, const json& snapshot, bool liveSa
     error.clear();
     return true;
 }
-void ActivateWaypoint(int depth) {
-    const int level = runStage.load();
-    if (!IsRunArenaLevel(level) || !runCleared[level] || !zoneSlots[level].waypointBoss ||
-        zoneSlots[level].absoluteDepth != depth || depth <= waypointDepth) return;
+void ActivateWaypoint(int level) {
+    if (!IsRunArenaLevel(level) || level != runStage.load() || runResume.active ||
+        !zoneSlots[level].waypointBoss || !runPlayer) return;
+    const int depth = zoneSlots[level].absoluteDepth;
+    if (depth <= waypointDepth || !WaypointMilestone(depth) ||
+        CharacterState::GetDeathMode(runPlayer) != CharacterState::DeathMode::Softcore) return;
     const int previous = waypointDepth;
     auto priorZone = std::move(waypointZone);
+    waypointZone = nullptr;
     waypointDepth = depth;
     std::string error;
     if (!SaveRunSnapshot(runGame.load(), runPlayer, error, true) || waypointZone.is_null()) {
@@ -13248,7 +13256,10 @@ void ActivateWaypoint(int depth) {
         waypointZone = std::move(priorZone);
         runError = "waypoint activation failed: " + error;
         AbyssTrace("waypoint.activation_failed", runPlayer, runError);
-    } else AbyssTrace("waypoint.activated", runPlayer, "previous=" + std::to_string(previous));
+        return;
+    }
+    pendingPortalSound.store(2642); // S14 object_waypoint_open
+    AbyssTrace("waypoint.activated", runPlayer, "previous=" + std::to_string(previous));
 }
 void CheckpointLivingRun(void* game, UnitAny* player) {
     const int level = runStage.load(std::memory_order_acquire);
@@ -15779,6 +15790,9 @@ bool RecordBossDefeat(void* game, UnitAny* defender, int level) {
     const unsigned previous = defeats.defeated;
     defeats.Record(defender->dwUnitId);
     auto& sourceZone = zoneSlots[level];
+    if (sourceZone.waypointBoss && previous != defeats.defeated &&
+        defeats.Complete(sourceZone.bossFormation))
+        ActivateWaypoint(level);
     if (previous != defeats.defeated && !sourceZone.replayCombat && runEncounters[level] == 2) {
         sourceZone.killedHostile = true; // Includes recovered native death sweeps.
         RollUberSource(game, runPlayer, defender, sourceZone,

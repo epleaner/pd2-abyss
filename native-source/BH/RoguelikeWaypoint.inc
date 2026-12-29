@@ -2,7 +2,7 @@
 // or write campaign waypoint bits for an Abyss checkpoint.
 constexpr int kWaypointOperate = 23;
 ContainerOperate stockWaypointOperate = nullptr;
-void ActivateWaypoint(int depth);
+void ActivateWaypoint(int level);
 
 bool ClearedWaypointBoss(int level) {
     const ZoneSlot& zone = zoneSlots[level];
@@ -24,16 +24,7 @@ int __fastcall OperateWaypoint(ContainerOperation* op, int operation) {
             " current=" + std::to_string(owner->unitId == waypointObjectId));
         return 0;
     }
-    const int depth = zoneSlots[owner->area].absoluteDepth;
-    if (waypointDepth != depth) {
-        ActivateWaypoint(depth);
-        if (waypointDepth != depth) return 0;
-        containerChangeMode(op->object, 2);
-        // S14 Sounds.txt object_waypoint_open. We skip the stock operating
-        // animation and travel menu, so play the ignition on the client.
-        pendingPortalSound.store(2642);
-    }
-    return 1;
+    return 1; // Already activated. Never open campaign travel or replay the sound.
 }
 
 bool AttachWaypointOperator(BYTE* server) {
@@ -99,6 +90,9 @@ bool EnsureWaypoint(void* game, UnitAny* player, int level) {
     if (mode == CharacterState::DeathMode::Hardcore) return true;
     if (mode != CharacterState::DeathMode::Softcore || !PortalArea(player, level) ||
         !ObservationTelemetry::MatchesContext(runEpoch, game, player)) return false;
+    // Also cover cleared rooms saved before automatic activation.
+    ActivateWaypoint(level);
+    if (waypointDepth != zoneSlots[level].absoluteDepth) return false;
     const BYTE* server = reinterpret_cast<const BYTE*>(GetModuleHandleA("D2Game.dll"));
     const BYTE signature[] = {0x83,0xec,0x08,0x56,0x57,0x8b,0xf9};
     const int act = zoneSlots[level].townAct;
@@ -140,7 +134,6 @@ bool EnsureWaypoint(void* game, UnitAny* player, int level) {
         std::lock_guard<std::mutex> lock(mutex);
         choiceNames[id] = std::move(name);
     }
-    const int desiredMode = waypointDepth == zoneSlots[level].absoluteDepth ? 2 : 0;
-    if (object->dwMode != desiredMode) containerChangeMode(object, desiredMode);
+    if (object->dwMode != 2) containerChangeMode(object, 2);
     return true;
 }
