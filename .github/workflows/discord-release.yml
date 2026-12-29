@@ -41,20 +41,23 @@ jobs:
             else . end |
             (if env.TITLE != "" then env.TITLE else (.name // .tag_name) end) as $title |
             (if env.SUMMARY != "" then env.SUMMARY else
-              ((.body // "") | gsub("\r"; "") | split("\n") |
-               map(select(test("^ *[-*] "))) | join("\n"))
+              ((.body // "") | gsub("\r"; "") |
+               if test("^## "; "m") then
+                 split("\n") | map(
+                   if startswith("## ") then "- **" + .[3:] + "**"
+                   elif test("^ *[-*] ") then "  " + .
+                   else . end
+                 ) | join("\n")
+               else . end)
             end) as $notes |
             if ($notes | length) == 0 then error("Expected patch note bullets or a summary") else . end |
             {
               allowed_mentions: {parse: []},
               flags: 4,
-              content: ("**" + $title[:128] + "**\n" +
-                ($notes | if env.SUMMARY == "" and length > 700 then
-                   .[:695] | sub("\n[^\n]*$"; "") | sub("\n- \\*\\*[^\n]+\\*\\*$"; "") + "\n…"
-                 else . end) +
+              content: ("**" + $title + "**\n" + $notes +
                 "\n\nDownload and full notes: <https://github.com/" + env.GITHUB_REPOSITORY + "/releases/latest>")
             } |
-            if (.content | length) > 2000 then error("Shorten the Discord roundup") else . end
+            if (.content | length) > 2000 then error("Full Discord announcement exceeds 2000 characters; shorten the notes before posting") else . end
             ' > announcement.json
       - name: Post to Discord announcements
         env:
@@ -65,5 +68,7 @@ jobs:
               -H 'Content-Type: application/json' --data-binary @announcement.json \
               "${DISCORD_WEBHOOK_URL:?Missing Discord webhook}?wait=true" |
             jq -e --slurpfile sent announcement.json '
-              .channel_id == "1584260216168390857" and .id != null and
-              .content == $sent[0].content and (.embeds | length) == 0'
+              if .channel_id == "1584260216168390857" and .id != null and
+                 .content == $sent[0].content and (.embeds | length) == 0
+              then {message_id: .id, characters: (.content | length)}
+              else error("Discord announcement did not match the full message") end'
