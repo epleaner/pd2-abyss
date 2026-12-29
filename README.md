@@ -51,7 +51,7 @@ Choose **Play in Wine** to start with sound enabled. The window maximizes after 
 
 ## Portals
 
-**Stash and Waypoints:** Every Market has a stash. In Softcore, a Waypoint boss portal appears every 25 depths. If a Market would appear at the same depth, only the Waypoint portal appears. Defeat the boss to activate the Waypoint. A stash appears beside it and is there when you return.
+**Stash and Waypoints:** Every Market has a stash. Every 25 depths, a Waypoint boss portal replaces any Market due at that depth. In both Hardcore and Softcore, clear the boss room to reveal a stash beside the lit Waypoint. The stash is there when you return. Only Softcore characters can respawn at a Waypoint. Hardcore death is permanent.
 
 **Respecs:** Every boss and miniboss drops an essence. Each act boss also has a 50% chance to drop a Token of Absolution. Each Evil Urn pack you defeat and each Treasure Fallen you kill has a 25% chance to drop a random essence. [See the essence sources and cube recipe](https://abyss.elipleaner.com/tables#essences).
 

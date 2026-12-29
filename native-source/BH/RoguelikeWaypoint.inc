@@ -18,7 +18,7 @@ int __fastcall OperateWaypoint(ContainerOperation* op, int operation) {
     if (operation != kWaypointOperate || owner->unitId != waypointObjectId ||
         !ActiveContainer(op, *owner, Pending::ZoneKind::Boss) || !ClearedWaypointBoss(owner->area) ||
         op->player->dwMode == PLAYER_MODE_DEATH || op->player->dwMode == PLAYER_MODE_DEAD ||
-        CharacterState::GetDeathMode(op->player) != CharacterState::DeathMode::Softcore) {
+        CharacterState::GetDeathMode(op->player) == CharacterState::DeathMode::Unknown) {
         AbyssTrace("waypoint.rejected", nullptr, "area=" + std::to_string(owner->area) +
             " operation=" + std::to_string(operation) +
             " current=" + std::to_string(owner->unitId == waypointObjectId));
@@ -82,12 +82,13 @@ bool EnsureWaypoint(void* game, UnitAny* player, int level) {
         !ClearedWaypointBoss(level)) return false;
     if (waypointObjectId) return true;
     const auto mode = CharacterState::GetDeathMode(player);
-    if (mode == CharacterState::DeathMode::Hardcore) return true;
-    if (mode != CharacterState::DeathMode::Softcore || !PortalArea(player, level) ||
+    if (mode == CharacterState::DeathMode::Unknown || !PortalArea(player, level) ||
         !ObservationTelemetry::MatchesContext(runEpoch, game, player)) return false;
-    // Also cover cleared rooms saved before automatic activation.
-    ActivateWaypoint(level);
-    if (waypointDepth != zoneSlots[level].absoluteDepth) return false;
+    // Both modes get the platform and stash. Only Softcore saves a respawn point.
+    if (mode == CharacterState::DeathMode::Softcore) {
+        ActivateWaypoint(level);
+        if (waypointDepth != zoneSlots[level].absoluteDepth) return false;
+    }
     const BYTE* server = reinterpret_cast<const BYTE*>(GetModuleHandleA("D2Game.dll"));
     const BYTE signature[] = {0x83,0xec,0x08,0x56,0x57,0x8b,0xf9};
     const int act = zoneSlots[level].townAct;

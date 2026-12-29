@@ -662,6 +662,7 @@ bool AttachAutomapOptions(BYTE* client) {
 }
 // S14 bank open and bank buttons check both rooms; grid insertion checks
 // the player room for page 4. No other action sees Sanctuary as a town.
+DWORD waypointObjectId = 0; // Server-thread only, scoped to the current cleared room.
 constexpr int kSanctuaryStashClass = 267; // S14 bank, OperateFn 32.
 UnitAny* FindServerObject(void* game, DWORD id, DWORD expectedClass);
 using RoomInTown = BOOL (__stdcall*)(Room1*);
@@ -676,7 +677,7 @@ BOOL __stdcall SanctuaryBankRoom(Room1* room) {
         if (level <= 0 || level >= 255 || !runStashIds[level] || !runCleared[level] ||
             (zoneSlots[level].kind != Pending::ZoneKind::Shrine &&
              zoneSlots[level].kind != Pending::ZoneKind::Merchant &&
-             !(zoneSlots[level].waypointBoss && waypointDepth == zoneSlots[level].absoluteDepth)) ||
+             !(zoneSlots[level].waypointBoss && waypointObjectId)) ||
             !zoneGame || zoneGame != runGame.load() || !runPlayer || !room ||
             !room->pRoom2 || !room->pRoom2->pLevel ||
             room->pRoom2->pLevel->dwLevelNo != static_cast<DWORD>(level)) break;
@@ -845,7 +846,6 @@ bool IsWaypointClass(DWORD id) {
     return false;
 }
 bool AttachWaypointOperator(BYTE* server);
-DWORD waypointObjectId = 0; // Server-thread only, scoped to the current cleared room.
 void ResetWaypointObject() { waypointObjectId = 0; }
 constexpr DWORD kMalusClass = 108;
 bool AttachMalusOperator(BYTE* server);
@@ -17144,7 +17144,7 @@ void SettleRunFrame() {
     const bool clearPending = runClearRetry.load(std::memory_order_acquire);
     if (!game || level < 13 || level > 254 || !PortalArea(player, level)) return;
     if (zoneSlots[level].waypointBoss && runCleared[level] && !waypointObjectId &&
-        runError.empty() && CharacterState::GetDeathMode(player) == CharacterState::DeathMode::Softcore) {
+        runError.empty() && CharacterState::GetDeathMode(player) != CharacterState::DeathMode::Unknown) {
         RequestServerSettlement();
         return;
     }
