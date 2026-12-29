@@ -8,6 +8,9 @@ on:
         description: "Published release to link, e.g. v0.8.65"
         required: true
         type: string
+      message_id:
+        description: "Existing Discord announcement to reformat in place (same release and text only)"
+        type: string
       title:
         description: "Optional announcement title (defaults to the release title)"
         type: string
@@ -43,7 +46,7 @@ jobs:
             (if env.SUMMARY != "" then env.SUMMARY else
               ((.body // "") | gsub("\r"; "") |
                if test("^## "; "m") then
-                 split("\n") | map(
+                 split("\n") | map(select(test("\\S")) |
                    if startswith("## ") then "- **" + .[3:] + "**"
                    elif test("^ *[-*] ") then "  " + .
                    else . end
@@ -59,16 +62,31 @@ jobs:
             } |
             if (.content | length) > 2000 then error("Full Discord announcement exceeds 2000 characters; shorten the notes before posting") else . end
             ' > announcement.json
-      - name: Post to Discord announcements
+      - name: Send and verify Discord announcement
         env:
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          MESSAGE_ID: ${{ inputs.message_id }}
         shell: bash
         run: |
-          curl --fail --silent --show-error --max-time 30 \
-              -H 'Content-Type: application/json' --data-binary @announcement.json \
-              "${DISCORD_WEBHOOK_URL:?Missing Discord webhook}?wait=true" |
-            jq -e --slurpfile sent announcement.json '
+          webhook="${DISCORD_WEBHOOK_URL:?Missing Discord webhook}"
+          request=(curl --fail --silent --show-error --max-time 30)
+          if [[ -n "$MESSAGE_ID" ]]; then
+            [[ "$MESSAGE_ID" =~ ^[0-9]{17,20}$ ]] || exit 1
+            url="$webhook/messages/$MESSAGE_ID"
+            "${request[@]}" "$url" | jq -e --slurpfile sent announcement.json '
+              def compact: gsub("\\s+"; " ");
+              .channel_id == "1584260216168390857" and .id == env.MESSAGE_ID and
+              (.content | compact) == ($sent[0].content | compact)' >/dev/null
+            "${request[@]}" -X PATCH -H 'Content-Type: application/json' \
+              --data-binary @announcement.json "$url" >/dev/null
+            "${request[@]}" "$url" > response.json
+          else
+            "${request[@]}" -H 'Content-Type: application/json' \
+              --data-binary @announcement.json "$webhook?wait=true" > response.json
+          fi
+          jq -e --slurpfile sent announcement.json '
               if .channel_id == "1584260216168390857" and .id != null and
+                 (env.MESSAGE_ID == "" or .id == env.MESSAGE_ID) and
                  .content == $sent[0].content and (.embeds | length) == 0
               then {message_id: .id, characters: (.content | length)}
-              else error("Discord announcement did not match the full message") end'
+              else error("Discord announcement did not match the full message") end' response.json
