@@ -72,11 +72,18 @@ jobs:
           request=(curl --fail --silent --show-error --max-time 30)
           if [[ -n "$MESSAGE_ID" ]]; then
             [[ "$MESSAGE_ID" =~ ^[0-9]{17,20}$ ]] || exit 1
-            url="$webhook/messages/$MESSAGE_ID"
-            "${request[@]}" "$url" | jq -e --slurpfile sent announcement.json '
+            # Message endpoints require the versioned API, unlike webhook execution.
+            base="${webhook%%\?*}"
+            base="${base%/}"
+            url="${base/\/api\/webhooks\//\/api\/v10\/webhooks\/}/messages/$MESSAGE_ID"
+            if ! curl --fail-with-body --silent --show-error --max-time 30 "$url" -o original.json; then
+              jq -r '"Discord lookup failed (code \(.code // "unknown"))"' original.json
+              exit 1
+            fi
+            jq -e --slurpfile sent announcement.json '
               def compact: gsub("\\s+"; " ");
               .channel_id == "1584260216168390857" and .id == env.MESSAGE_ID and
-              (.content | compact) == ($sent[0].content | compact)' >/dev/null
+              (.content | compact) == ($sent[0].content | compact)' original.json >/dev/null
             "${request[@]}" -X PATCH -H 'Content-Type: application/json' \
               --data-binary @announcement.json "$url" >/dev/null
             "${request[@]}" "$url" > response.json
