@@ -51,6 +51,10 @@ Choose **Play in Wine** to start with sound enabled. The window maximizes after 
 
 ## Portals
 
+**Stash and Waypoints:** Every Market has a stash. In Softcore, a Waypoint boss portal appears every 25 depths. If a Market would appear at the same depth, only the Waypoint portal appears. Defeat the boss to activate the Waypoint. A stash appears beside it and is there when you return.
+
+**Respecs:** Every boss and miniboss drops an essence. Each act boss also has a 50% chance to drop a Token of Absolution. Each Evil Urn pack you defeat and each Treasure Fallen you kill has a 25% chance to drop a random essence. [See the essence sources and cube recipe](https://abyss.elipleaner.com/tables#essences).
+
 | Portal | Description |
 | --- | --- |
 | Monster <br><a href="https://abyss.elipleaner.com/gallery/zones/equipment-rare.webp"><img src="https://abyss.elipleaner.com/gallery/zones/equipment-rare.webp" alt="Hell Temptress of Tangerine. Medium Area. Magic Find +52%. Gold Find +52%. Monsters have +8% Magic Absorb. Monsters have +2518 Life Regeneration. Rare gear chance +2.61%. Reward: Equipment." width="260"></a> | <p>Monster portals can roll normal, magic, or rare, borrowing from PD2’s map system.</p><p>Monster portals can roll with different reward types, which informs what drops from monsters in that zone:</p><ul><li>Equipment: general loot</li><li>Socket bases, gems, runes and jewels: Bases with open sockets, gems, runes, and jewels only</li><li>Unique gear</li><li>Set gear</li><li>Jewelry</li><li>Charms</li></ul><p>Starting at depth 51, your corrupted twin has a chance of appearing in monster zones. At depth 100, a second corrupted character has a chance of appearing as well.</p><p>Starting at depth 80, corrupted mercenaries have a chance of appearing in monster zones.</p> |
