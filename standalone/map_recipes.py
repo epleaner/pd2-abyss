@@ -5,6 +5,13 @@ the immutable Store record before staging. Do not substitute an unpinned archive
 """
 import json
 
+WILDTEMPLE_PATH = "data/global/tiles/Expansion/wildtemple/RogC-wildtemple.ds1"
+COVERED_TEMPLE_RECORD = {
+    "path": WILDTEMPLE_PATH,
+    "bytes": 26250,
+    "sha256": "7c45767add680f559c362aa554df429a01bfb6ac95006f609cd14014cad21dd9",
+}
+
 DATA = json.loads(r'''
 {
   "archives": {
@@ -812,10 +819,10 @@ DATA = json.loads(r'''
       "output": {
         "bytes": 26250,
         "path": "data/global/tiles/Expansion/wildtemple/RogC-wildtemple.ds1",
-        "sha256": "7c45767add680f559c362aa554df429a01bfb6ac95006f609cd14014cad21dd9"
+        "sha256": "20a17022a6d14e9f65c10b104fe1db325ec10b2be4172e9fc020cd52e1f9bda4"
       },
       "sourceBytes": 27250,
-      "operation": "clear",
+      "operation": "wildtemple",
       "walls": [
         [
           0,

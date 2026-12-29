@@ -964,6 +964,12 @@ DWORD __stdcall MarketPriceHook(UnitAny* player, UnitAny* item, DWORD difficulty
         const unsigned price = base ? UberMarket::Price(base->dwcode) : 0;
         if (price) return price;
     }
+    if (!transaction && vendor == static_cast<DWORD>(MerchantQuality::NpcClass::Akara) &&
+        item && item->dwType == UNIT_ITEM) {
+        const auto* base = D2COMMON_GetItemText(item->dwTxtFileNo);
+        if (base && base->dwcode == MerchantQuality::kExtractionScroll)
+            return MerchantQuality::kExtractionPrice;
+    }
     const DWORD native = originalMarketPrice(player, item, difficulty, quest, vendor, transaction);
     if (!transaction && native > MerchantQuality::kStarterPriceCap &&
         item && item->dwType == UNIT_ITEM && item->pItemData && item->pItemData->dwQuality == 2) {
@@ -3282,8 +3288,7 @@ bool FillMarketRoleStock(void* game, UnitAny* player, UnitAny* npc) {
     std::array<std::array<unsigned, 2048>, 4> pageIndices;
     std::array<unsigned, 4> pageCounts{};
     unsigned totalCandidates = 0;
-    const int jewelTab = MerchantQuality::StoreTab(role, MerchantQuality::Category::Jewel);
-    int jewelDraw = -1;
+    std::array<int, 4> priorityDraw{-1, -1, -1, -1};
     for (int baseId = 0;
          baseId < stockMarketBases->nItemsTxtRecordCount; ++baseId) {
         MarketRoleCandidate candidate{};
@@ -3296,8 +3301,9 @@ bool FillMarketRoleStock(void* game, UnitAny* player, UnitAny* npc) {
         if (totalCandidates == candidates.size() ||
             pageCounts[page] == pageIndices[page].size())
             return MarketEquipmentFailure("candidate_capacity_exceeded");
-        if (candidate.category == MerchantQuality::Category::Jewel)
-            jewelDraw = static_cast<int>(pageCounts[page]);
+        if (candidate.category == MerchantQuality::Category::Jewel ||
+            candidate.code == MerchantQuality::kExtractionScroll)
+            priorityDraw[page] = static_cast<int>(pageCounts[page]);
         candidates[totalCandidates] = candidate;
         pageIndices[page][pageCounts[page]++] = totalCandidates++;
     }
@@ -3328,9 +3334,9 @@ bool FillMarketRoleStock(void* game, UnitAny* player, UnitAny* npc) {
         unsigned remainingCandidates = count;
         bool normalPlaced = false, superiorPlaced = false;
         while (remainingCandidates && placed < target && freeCells) {
-            // Reserve one eligible jewel before filling the shared gems tab.
-            const int draw = placed == 0 && remainingCandidates == count &&
-                static_cast<int>(page) == jewelTab && jewelDraw >= 0 ? jewelDraw :
+            // Reserve the jewel or extraction scroll before sampling the shared tab.
+            const int draw = remainingCandidates == count && priorityDraw[page] >= 0 ?
+                priorityDraw[page] :
                 MarketNativeRandom(seed, 0, static_cast<int>(remainingCandidates));
             if (draw < 0 || static_cast<unsigned>(draw) >= remainingCandidates)
                 return MarketEquipmentFailure("invalid_market_random");

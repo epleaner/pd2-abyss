@@ -37,6 +37,8 @@ constexpr int ClassForType(std::uint32_t code) {
 constexpr bool IsNamedQuality(int quality) {
     return quality == 5 || quality == 7;
 }
+inline constexpr auto kExtractionScroll = ItemTypeCode('x','t','r',' ');
+inline constexpr std::uint32_t kExtractionPrice = 500;
 constexpr bool IsSkeletonKeyCode(std::uint32_t code) {
     return code == ItemTypeCode('k','e','y',' ') || code == ItemTypeCode('k','e','y','\0');
 }
@@ -318,6 +320,9 @@ constexpr Category ClassGearCategory(std::uint32_t typeCode) {
 constexpr Category ClassifyItem(Merchant merchant, const ItemTypeFacts& type,
     int quality, std::uint32_t itemCode) {
     if (IsNamedQuality(quality)) return Category::Unknown;
+    if (itemCode == kExtractionScroll)
+        return merchant == Merchant::Akara && quality == 2 &&
+            type.directTypeCode == ItemTypeCode('r','x','t','r') ? Category::Supply : Category::Unknown;
     const Category infusion = CraftInfusionCategory(itemCode);
     if (infusion != Category::Unknown) return infusion;
     if (ForbiddenCode(itemCode) ||

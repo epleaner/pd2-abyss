@@ -175,6 +175,23 @@ def _harem_gallery(output, width, height, walls, count_offset):
         place((floor,), x, 18)
 
 
+def _open_wildtemple(output, width, height, walls):
+    """Remove only the non-colliding roof overlays from the combat entrance."""
+    if (width, height, len(walls)) != (23, 28, 4):
+        raise ValueError("Unsupported Wild Temple layout")
+    # Entrance.dt1: all 62 type-15 tiles used here have empty 5x5 flag
+    # arrays. Leave stacked walls, trees, shadows and stair floors intact.
+    for (tile, orientation), expected in zip(walls, (0, 57, 34, 29)):
+        removed = 0
+        for index in range(0, width * height * 4, 4):
+            if _I32.unpack_from(output, orientation + index)[0] == 15:
+                output[tile + index:tile + index + 4] = _EMPTY
+                output[orientation + index:orientation + index + 4] = _EMPTY
+                removed += 1
+        if removed != expected:
+            raise ValueError("Unexpected Wild Temple roof layout")
+
+
 def reconstruct(source: bytes, operation: str, wall_cells: list[list[int]]) -> bytes:
     """Apply the selected semantic map edit, never binary deltas."""
     if operation == "copy":
@@ -183,7 +200,7 @@ def reconstruct(source: bytes, operation: str, wall_cells: list[list[int]]) -> b
         return source
     (width, height, wall_offsets, count_offset, objects, end_objects,
      path_count_offset, path_owners) = _layout(source)
-    if operation in ("clear", "harem"):
+    if operation in ("clear", "harem", "wildtemple"):
         kept = []
     elif operation == "town":
         kept = [row for row in objects if row[0] != 1 and
@@ -216,4 +233,6 @@ def reconstruct(source: bytes, operation: str, wall_cells: list[list[int]]) -> b
         output[orientation + index:orientation + index + 4] = _EMPTY
     if operation == "harem":
         _harem_gallery(output, width, height, wall_offsets, count_offset)
+    elif operation == "wildtemple":
+        _open_wildtemple(output, width, height, wall_offsets)
     return bytes(output)

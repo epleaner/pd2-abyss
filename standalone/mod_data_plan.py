@@ -110,6 +110,15 @@ def _validated_baseline(plan):
     return baseline, revision
 
 
+def _asset_layout(records):
+    """Match historical plans to the same bundle without changing their pins."""
+    if map_recipes.COVERED_TEMPLE_RECORD not in records:
+        return records
+    current = _MAP_RECIPES[map_recipes.WILDTEMPLE_PATH]["output"]
+    return [current if record == map_recipes.COVERED_TEMPLE_RECORD else record
+            for record in records]
+
+
 def _validate_revision(baseline, revision):
     if (not {"schema_version", "revision", "baseline_id", "files", "changes"} <= set(revision) or
             not set(revision) <= _REVISION_FIELDS or type(revision["schema_version"]) is not int or
@@ -117,7 +126,7 @@ def _validate_revision(baseline, revision):
         raise ValueError("Invalid revision metadata")
     mod_data._identifier(revision["revision"], "mod_")
     assets = revision.get("visual_assets", [])
-    if (revision.get("monsters") or assets not in
+    if (revision.get("monsters") or not isinstance(assets, list) or _asset_layout(assets) not in
             ([], [_ARENA_RECORD], _MAP_RECORDS, _MAP_TOME_RECORDS,
              _MAP_SCROLL_RECORDS, _MAP_TOME_SCROLL_RECORDS, _BRANDED_RECORDS,
              _CUSTOM_TITLE_RECORDS)):
@@ -186,6 +195,7 @@ class _AuthenticatedRender(mod_data.Store):
                     _SCROLL_RECORD if record["path"] == tome_art.SCROLL_OUTPUT_PATH else
                     _TOME_RECORD if record["path"] == tome_art.OUTPUT_PATH else
                     _ARENA_RECORD if record["path"] == ARENA_PATH else
+                    map_recipes.COVERED_TEMPLE_RECORD if record == map_recipes.COVERED_TEMPLE_RECORD else
                     _MAP_RECIPES[record["path"]]["output"])
         if record != expected or record["path"] not in self.assets:
             raise ValueError("Unexpected game asset")
@@ -209,7 +219,7 @@ def _arena_from_classic(path):
 
 
 def _map_assets(classic_archive, expansion_archive, patch_archive, maps_archive, *,
-                include_tome=False, include_scroll=False):
+                include_tome=False, include_scroll=False, covered_temple=False):
     paths = {"d2data.mpq": classic_archive, "d2exp.mpq": expansion_archive,
              "patch_d2.mpq": patch_archive, "pd2maps.mpq": maps_archive}
     if os.name != "nt":
@@ -241,10 +251,12 @@ def _map_assets(classic_archive, expansion_archive, patch_archive, maps_archive,
                 source = read(recipe["member"].replace("/", "\\"))
                 if (len(source), mod_data._hash(source)) != (recipe["sourceBytes"], recipe["sourceSha"]):
                     raise ValueError(f"Incompatible map in {archive}: {recipe['member']}")
-                derived = ds1_reconstruct.reconstruct(source, recipe["operation"], recipe["walls"])
+                covered = covered_temple and output == map_recipes.WILDTEMPLE_PATH
+                operation = "clear" if covered else recipe["operation"]
+                derived = ds1_reconstruct.reconstruct(source, operation, recipe["walls"])
                 if output in _SEALED_TOWN_MAPS:
                     derived = ds1_reconstruct.seal_town(derived)
-                record = recipe["output"]
+                record = map_recipes.COVERED_TEMPLE_RECORD if covered else recipe["output"]
                 if (len(derived), mod_data._hash(derived)) != (record["bytes"], record["sha256"]):
                     raise ValueError("Derived map differs from pinned revision: " + output)
                 assets[output] = derived
@@ -278,12 +290,14 @@ def render_plan(plan: dict, pd2_archive: Path, classic_archive: Path, output_dir
         if (len(localization), mod_data._hash(localization)) != (source["bytes"], source["sha256"]):
             raise ValueError("Authenticated PD2 localization differs")
         mod_strings._parse(localization)
-    visual_assets = revision.get("visual_assets", [])
+    records = revision.get("visual_assets", [])
+    visual_assets = _asset_layout(records)
     branded = visual_assets == _BRANDED_RECORDS
     custom_title = visual_assets == _CUSTOM_TITLE_RECORDS
     if branded or custom_title:
         visual_assets = _MAP_TOME_SCROLL_RECORDS
     assets = (_map_assets(classic_archive, expansion_archive, patch_archive, maps_archive,
+                          covered_temple=map_recipes.COVERED_TEMPLE_RECORD in records,
                           include_tome=visual_assets in (_MAP_TOME_RECORDS, _MAP_TOME_SCROLL_RECORDS),
                           include_scroll=visual_assets in (_MAP_SCROLL_RECORDS, _MAP_TOME_SCROLL_RECORDS))
               if visual_assets in (_MAP_RECORDS, _MAP_TOME_RECORDS, _MAP_SCROLL_RECORDS,
