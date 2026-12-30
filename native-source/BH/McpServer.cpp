@@ -432,7 +432,7 @@ json ToolsList() {
              {"maxItems", 4}, {"items", {{"type", "integer"},
                  {"minimum", 0}, {"maximum", 32767}}}}},
          {"run_level", {{"type", "integer"}, {"minimum", 1}, {"maximum", INT_MAX}}},
-         {"boss_extras", {{"type", "array"}, {"minItems", 1}, {"maxItems", 2},
+         {"boss_extras", {{"type", "array"}, {"minItems", 1}, {"maxItems", 9},
              {"items", {{"type", "integer"}, {"enum", {156, 211, 242, 243, 544}}}}}},
          {"encounter", {{"type", "object"}}},
          {"zone_type", {{"type", "string"}, {"enum", {"monster", "boss", "merchant", "shrine", "chest", "forge", "armory", "evil_urns", "imbue", "malus", "treasure_fallen"}}}},

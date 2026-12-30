@@ -9083,13 +9083,7 @@ bool FormatChoiceName(wchar_t (&text)[2048], const wchar_t* monsterName,
     bool hasPrefix = false, hasSuffix = false;
     wchar_t groupName[64]{};
     if (zone.bossFormation.Extras()) {
-        const auto& group = zone.bossFormation;
-        const auto* first = RoguelikeBosses::FinaleName(zone.classId);
-        const auto* second = RoguelikeBosses::FinaleName(group.second);
-        const auto* third = RoguelikeBosses::FinaleName(group.third);
-        if (!first || !second || (group.third >= 0 && !third)) return false;
-        if (third) swprintf_s(groupName, L"%ls, %ls, %ls", first, second, third);
-        else swprintf_s(groupName, L"%ls, %ls", first, second);
+        if (!RoguelikeBosses::FormationName(zone.classId, zone.bossFormation, groupName)) return false;
         displayName = groupName;
     } else if (BossZone(zone.kind) && zone.classId == RoguelikeBosses::kUberTristram) {
         displayName = L"Uber Tristram";
@@ -13127,8 +13121,9 @@ json ZoneSnapshot(const Pending::Zone& zone, bool cleared,
         {"forge_token_id", zone.forgeTokenId},
         {"affixes", AffixSnapshot(zone.affixes)}};
     if (zone.bossFormation.Extras()) {
-        result["boss_second"] = zone.bossFormation.second;
-        result["boss_third"] = zone.bossFormation.third;
+        result["boss_extras"] = json::array();
+        for (int id : zone.bossFormation.extra)
+            if (id >= 0) result["boss_extras"].push_back(id);
     }
     if (!zone.encounter.is_null()) result["lab_encounter"] = zone.encounter;
     if (zone.waypointAct) result["waypoint_act"] = zone.waypointAct;
@@ -13438,16 +13433,26 @@ bool ReadZoneSnapshot(const json& value, int expectedLevel, int legacyDepth,
             RoguelikeLoot::ZoneLootScaleBP(1), zone.lootScaleBP)) return false;
     if (zone.lootScaleBP && (zone.kind != Pending::ZoneKind::Monster ||
             zone.lootScaleBP < 2000)) return false;
-    if (value.contains("boss_formation") || value.contains("boss_second") || value.contains("boss_third")) {
+    if (value.contains("boss_formation") || value.contains("boss_extras") ||
+        value.contains("boss_second") || value.contains("boss_third")) {
         int formation;
-        if (!SnapshotInteger(value, "boss_formation", 0, 2, formation)) return false;
-        if (value.contains("boss_second") || value.contains("boss_third")) {
-            if (!formation || !SnapshotInteger(value, "boss_second", 0, 32767, zone.bossFormation.second) ||
-                !SnapshotInteger(value, "boss_third", -1, 32767, zone.bossFormation.third)) return false;
+        auto& extra = zone.bossFormation.extra;
+        if (!SnapshotInteger(value, "boss_formation", 0, static_cast<int>(extra.size()), formation)) return false;
+        if (value.contains("boss_extras")) {
+            const auto& ids = value["boss_extras"];
+            if (!formation || !ids.is_array() || ids.size() != static_cast<unsigned>(formation) ||
+                value.contains("boss_second") || value.contains("boss_third")) return false;
+            for (unsigned i = 0; i < ids.size(); ++i) {
+                if (!ids[i].is_number_integer() || ids[i] < 0 || ids[i] > 32767) return false;
+                extra[i] = ids[i].get<int>();
+            }
+        } else if (value.contains("boss_second") || value.contains("boss_third")) {
+            if (!formation || !SnapshotInteger(value, "boss_second", 0, 32767, extra[0]) ||
+                !SnapshotInteger(value, "boss_third", -1, 32767, extra[1])) return false;
         } else if (formation) {
             // v0.8.80 only stored the two fixed encounter codes.
-            if (formation == 1 && classId == 156) zone.bossFormation = {544, -1};
-            else if (formation == 2 && classId == 243) zone.bossFormation = {243, 243};
+            if (formation == 1 && classId == 156) extra[0] = 544;
+            else if (formation == 2 && classId == 243) extra[0] = extra[1] = 243;
             else return false;
         }
         if (zone.bossFormation.Extras() != static_cast<unsigned>(formation) ||
@@ -13535,7 +13540,7 @@ json CreateTestPortal(void* game, UnitAny* player, Pending& request) {
     zone.depth = (std::min)(99, zone.absoluteDepth);
     if (!RoguelikeBosses::ValidFormation(zone.bossFormation, zone.absoluteDepth,
             zone.classId, zone.bossSuperuniqueId))
-        return Failure("formations require act bosses at depth 60 (pair) or 80 (trio)");
+        return Failure("invalid Act boss roster, duplicate count or formation depth");
     if (!zone.encounter.is_null() && !ValidLabEncounter(zone.encounter, zone.absoluteDepth))
         return Failure("invalid encounter options or depth below Nemesis (51) or mercenary (80) minimum");
     json created = CreateTrigger(game, player, request, &layout.portals[0],
@@ -15741,10 +15746,11 @@ bool SelectBossCandidate(void* game, unsigned depth,
     }
     selected = selection.selected;
     const int absoluteDepth = NextAbsoluteDepth();
-    if (absoluteDepth >= 80) {
+    if (absoluteDepth >= RoguelikeBosses::kUnlockDepths.front() &&
+        !RoguelikeBosses::IsUberEncounterRoot(selected.classId) && selected.classId != RoguelikeBosses::kLucion) {
         const auto roster = RoguelikeBosses::RollFormation(absoluteDepth, selected.classId,
-            selection.eligibleFinales, random() % 100, random);
-        formation = {roster[1], roster[2]};
+            selection.eligibleFinales, std::uniform_int_distribution<unsigned>(0, 9999)(random), random);
+        std::copy(roster.begin() + 1, roster.end(), formation.extra.begin());
         if (formation.Extras()) selected = {roster[0], -1, CampaignBossAct(roster[0], -1)};
     }
     error.clear();
@@ -16774,9 +16780,16 @@ void DropBossReward(void* game, UnitAny* player, UnitAny* boss, int itemLevel, Z
     if (runError.empty()) {
         const int quantity = std::uniform_int_distribution<int>(
             RoguelikeLoot::kBossShardMinimum, RoguelikeLoot::kBossShardMaximum)(random) * (1 + extras);
-        const json shard = DropShardStack(game, player, boss, itemLevel, random(),
-            RoguelikeLoot::DepthReward(quantity, zone.absoluteDepth, 36));
-        if (!shard.value("ok", false)) ReportRunDropFailure(game, player, shard);
+        unsigned remaining = RoguelikeLoot::DepthReward(quantity, zone.absoluteDepth, 120);
+        while (remaining && runError.empty()) {
+            const unsigned stack = (std::min)(remaining, 50u);
+            const json shard = DropShardStack(game, player, boss, itemLevel, random(), stack);
+            if (!shard.value("ok", false)) {
+                ReportRunDropFailure(game, player, shard);
+                break;
+            }
+            remaining -= stack;
+        }
     }
 }
 // The 0x15 callback is the client-to-server chat receiver, not a sender.
@@ -19079,7 +19092,7 @@ bool ParseTestZone(const json& args, int level,
     if (args.contains("boss_extras")) {
         const auto& extras = args["boss_extras"];
         if (kind != Pending::ZoneKind::Boss || !extras.is_array() ||
-            extras.empty() || extras.size() > 2 || superuniqueId >= 0) {
+            extras.empty() || extras.size() > zone.bossFormation.extra.size() || superuniqueId >= 0) {
             error = "invalid additional bosses";
             return false;
         }
@@ -19089,7 +19102,7 @@ bool ParseTestZone(const json& args, int level,
                 error = "invalid boss class";
                 return false;
             }
-            (i ? zone.bossFormation.third : zone.bossFormation.second) = static_cast<int>(id);
+            zone.bossFormation.extra[i] = static_cast<int>(id);
         }
     }
     if (args.contains("encounter")) {

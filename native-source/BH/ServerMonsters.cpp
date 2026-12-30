@@ -9,6 +9,7 @@
 #include "ServerSpawns.h"
 #include "RoguelikeMonsterScaling.h"
 #include "RoguelikeUber.h"
+#include "RoguelikeBosses.h"
 #include "RoguelikeInvaders.h"
 #include "RoguelikeResistance.h"
 #include "RoguelikeProgression.h"
@@ -577,7 +578,7 @@ bool ValidEncounterRoster(const ServerMonsters::Request& request) {
                     enemy.superuniqueId == -1 && enemy.rank == Rank::Normal;
             });
     }
-    return roster.size() <= (request.bossEncounter ? 3u : 1u) &&
+    return roster.size() <= (request.bossEncounter ? RoguelikeBosses::kMaxBosses : 1u) &&
         std::all_of(roster.begin(), roster.end(), [](const ServerMonsters::Enemy& enemy) {
             return enemy.count == 1 && (enemy.rank == Rank::Normal || enemy.rank == Rank::Unique);
         });

@@ -50,7 +50,7 @@ void RollUberClearSources(void* game, UnitAny* player, const ZoneSlot& zone) {
         if (!result.value("ok", false)) ReportRunDropFailure(game, player, result);
     } else if (BossZone(zone.kind) && zone.bossFormation.Extras()) {
         RollUberSource(game, player, nullptr, zone, Multiple);
-        if (zone.bossFormation.Extras() == 2)
+        if (zone.bossFormation.Extras() >= 2)
             RollUberSource(game, player, nullptr, zone, Triple);
     }
 }

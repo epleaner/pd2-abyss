@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cstdint>
+#include <cwchar>
 #include <string_view>
 
 namespace RoguelikeBosses {
@@ -52,9 +53,16 @@ constexpr std::array<int, 3> EncounterClasses(int classId) noexcept {
 }
 
 // The root stays in the normal boss slot for arena selection and rewards.
+inline constexpr std::array<int, 9> kUnlockDepths{60, 80, 101, 117, 134, 150, 167, 184, 200};
+constexpr unsigned kMaxBosses = 1 + kUnlockDepths.size();
+using BossRoster = std::array<int, kMaxBosses>;
 struct Formation {
-    int second = -1, third = -1;
-    constexpr unsigned Extras() const noexcept { return third >= 0 ? 2 : second >= 0 ? 1 : 0; }
+    std::array<int, kMaxBosses - 1> extra{-1,-1,-1,-1,-1,-1,-1,-1,-1};
+    constexpr unsigned Extras() const noexcept {
+        unsigned n = 0;
+        while (n < extra.size() && extra[n] >= 0) ++n;
+        return n;
+    }
 };
 inline constexpr std::array<int, 5> kFinales{156, 211, 242, 243, 544};
 constexpr unsigned FinaleBit(int classId) noexcept {
@@ -72,49 +80,106 @@ constexpr const wchar_t* FinaleName(int classId) noexcept {
     default: return nullptr;
     }
 }
-constexpr int kPairDepth = 60;
-constexpr int kTrioDepth = 80;
-constexpr bool ValidFormation(Formation formation, int absoluteDepth, int root,
-    int superuniqueId) noexcept {
-    if (!formation.Extras()) return true;
-    return superuniqueId == -1 && FinaleBit(root) && FinaleBit(formation.second) &&
-        absoluteDepth >= kPairDepth && (formation.third == -1 ||
-            (absoluteDepth >= kTrioDepth && FinaleBit(formation.third)));
+constexpr bool ValidFormation(const Formation& formation, int depth, int root, int superuniqueId) noexcept {
+    for (unsigned i = 0; i < formation.extra.size(); ++i) {
+        const int id = formation.extra[i];
+        if (id == -1) continue;
+        if (!FinaleBit(root) || !FinaleBit(id) || superuniqueId != -1 ||
+            depth < kUnlockDepths[i] || (i && formation.extra[i-1] == -1)) return false;
+        unsigned copies = id == root;
+        for (unsigned j = 0; j < i; ++j) copies += formation.extra[j] == id;
+        if (copies >= 3) return false;
+    }
+    return true;
+}
+
+// Cumulative basis points for at least 2, 3, ... 10 bosses. Locked tails
+// stay on the largest unlocked group, without changing the single-boss odds.
+constexpr unsigned FormationSize(int depth, unsigned ticket) noexcept {
+    constexpr unsigned start[] = {1100,300,0,0,0,0,0,0,0};
+    constexpr unsigned middle[] = {3500,2100,1200,700,300,100,0,0,0};
+    constexpr unsigned end[] = {6000,4200,2900,2000,1300,800,500,250,100};
+    if (depth < 80) return depth >= 60 && ticket < 800 ? 2 : 1;
+    const auto* a = depth < 150 ? start : middle;
+    const auto* b = depth < 150 ? middle : end;
+    const unsigned step = depth <= 100 ? 0 : depth >= 200 ? 50 : (depth - 100) % 50;
+    unsigned size = 1;
+    for (unsigned i = 0; i < kUnlockDepths.size() && depth >= kUnlockDepths[i]; ++i) {
+        if (ticket >= a[i] + (b[i] - a[i]) * step / 50) break;
+        ++size;
+    }
+    return size;
+}
+constexpr BossRoster Roster(int root, const Formation& formation) noexcept {
+    BossRoster roster{root};
+    for (unsigned i = 0; i < formation.extra.size(); ++i) roster[i+1] = formation.extra[i];
+    if (!formation.Extras()) {
+        const auto encounter = EncounterClasses(root);
+        roster[1] = encounter[1];
+        roster[2] = encounter[2];
+    }
+    return roster;
 }
 template<class Random>
-std::array<int, 3> RollFormation(int depth, int root, unsigned eligible,
-    unsigned ticket, Random& random) {
-    std::array<int, 3> roster{root, -1, -1};
-    if (depth < kPairDepth || !eligible || IsUberEncounterRoot(root) || root == kLucion ||
-        ticket >= (depth >= kTrioDepth ? 11u : 8u)) return roster;
+BossRoster RollFormation(int depth, int root, unsigned eligible, unsigned ticket, Random& random) {
+    BossRoster roster{};
+    roster.fill(-1);
+    roster[0] = root;
+    const unsigned size = FormationSize(depth, ticket);
+    if (size == 1 || !eligible || IsUberEncounterRoot(root) || root == kLucion) return roster;
     std::array<int, 5> pool{};
+    std::array<unsigned, 5> copies{};
     unsigned count = 0;
     for (int id : kFinales)
         if (eligible & FinaleBit(id)) pool[count++] = id;
-    // Independent picks with replacement: repeats are distinct server units.
-    for (unsigned i = 0; i < (ticket < 8 ? 2u : 3u); ++i)
-        roster[i] = pool[random() % count];
+    for (unsigned i = 0; i < size && count; ++i) {
+        const unsigned pick = random() % count;
+        roster[i] = pool[pick];
+        if (++copies[pick] == 3) {
+            --count;
+            pool[pick] = pool[count];
+            copies[pick] = copies[count];
+        }
+    }
     return roster;
 }
-constexpr std::array<int, 3> Roster(int root, Formation formation) noexcept {
-    if (formation.Extras()) return {root, formation.second, formation.third};
-    return EncounterClasses(root);
+
+inline bool FormationName(int root, const Formation& formation, wchar_t (&text)[64]) {
+    const auto roster = Roster(root, formation);
+    unsigned seen = 0, length = 0;
+    for (int id : roster) {
+        if (id < 0) break;
+        const unsigned bit = FinaleBit(id);
+        if (!bit) return false;
+        if (seen & bit) continue;
+        unsigned copies = 0;
+        for (int other : roster) copies += other == id;
+        const int n = std::swprintf(text + length, 64 - length, L"%ls%ls%ls",
+            seen ? L", " : L"", FinaleName(id), copies == 3 ? L" x3" : copies == 2 ? L" x2" : L"");
+        if (n < 0 || static_cast<unsigned>(n) >= 64 - length) return false;
+        length += n;
+        seen |= bit;
+    }
+    return seen != 0;
 }
 
 struct BossDefeats {
-    std::array<std::uint32_t, 3> ids{};
+    std::array<std::uint32_t, kMaxBosses> ids{};
     unsigned defeated = 0;
     unsigned expected = 0;
 
     bool Contains(std::uint32_t id) const noexcept {
-        return id && (id == ids[0] || id == ids[1] || id == ids[2]);
+        for (auto member : ids) if (member == id) return id != 0;
+        return false;
     }
     void Record(std::uint32_t id) noexcept {
         for (std::size_t i = 0; i < ids.size(); ++i)
             if (id && id == ids[i]) defeated |= 1u << i;
     }
     unsigned Spawned() const noexcept {
-        return ids[2] ? 3u : ids[1] ? 2u : ids[0] ? 1u : 0u;
+        unsigned n = 0;
+        while (n < ids.size() && ids[n]) ++n;
+        return n;
     }
     bool Append(std::uint32_t id) noexcept {
         const unsigned index = Spawned();
@@ -122,7 +187,7 @@ struct BossDefeats {
         ids[index] = id;
         return true;
     }
-    bool Complete(Formation formation = {}) const noexcept {
+    bool Complete(const Formation& formation = {}) const noexcept {
         const unsigned required = formation.Extras() ? formation.Extras() + 1 :
             expected ? expected : Spawned();
         return required && Spawned() == required && defeated == (1u << required) - 1;
