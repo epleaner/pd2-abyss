@@ -3,6 +3,12 @@
 // Do not use this snippet as a standalone filter: it would not retain your other rules.
 // %NAME% keeps each item's normal name; no %CONTINUE% means later hide rules cannot override it.
 
+// Permanent quest rewards
+ItemDisplay[ysk]: %GOLD%%NAME% // Book of Skill
+ItemDisplay[yhp]: %GOLD%%NAME% // Potion of Life
+ItemDisplay[yat]: %GOLD%%NAME% // Book of Attributes
+ItemDisplay[yrs]: %GOLD%%NAME% // Scroll of Resistance
+
 // Tome and all sixteen inscription choices
 ItemDisplay[rmt]: %NAME% // Tome of Rememberance
 ItemDisplay[fg1]: %NAME% // Magic Find
