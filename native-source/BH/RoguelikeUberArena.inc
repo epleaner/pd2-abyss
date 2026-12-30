@@ -50,7 +50,9 @@ void StartUberArena(void* game, UnitAny* player, int level, ZoneSlot& zone) {
     ledger.expected = level == 185 ? 3 : level == 163 ? 2 : 1;
     SetUberEvent(game, level, zone.uberTier);
     if (zone.replayUberPresets) ReplayUberRooms(game, zone);
-    if (level == 163 || (level <= 135 && zone.replayUberPresets)) {
+    // Transfer can activate rooms before the event is armed even on first
+    // entry. PD2's event flags guard the mini roll, not the DS1 replay flag.
+    if (level == 163 || level <= 135) {
         // Stock room callback: activate the final gate or roll the mini in
         // previously initialized rooms that won't call the dispatcher again.
         auto* mod = reinterpret_cast<BYTE*>(GetModuleHandleA("ProjectDiablo.dll"));

@@ -1387,7 +1387,7 @@ int __stdcall LimitMonsterHeal(UnitAny* target, int requested) {
     void* game = runGame.load(std::memory_order_acquire);
     const int area = runStage.load(std::memory_order_acquire);
     const int depth = ServerSpawns::CombatRunDepth(game, area);
-    if (!depth || target->dwType != UNIT_MONSTER ||
+    if (!depth || RoguelikeProgression::UberArena(area) || target->dwType != UNIT_MONSTER ||
         !ServerSpawns::LateMonsterLevel(game, area, depth, target, target->dwUnitId) ||
         !ServerSpawns::IsRunHostile(target)) return requested;
     const int life = D2COMMON_GetUnitStat(target, STAT_HP, 0);
@@ -5643,6 +5643,31 @@ PresetUnit* __stdcall ArenaRoomPresets(Room1* room) {
         (zoneSlots[level].townAct || zoneSlots[level].suppressUberPresets)) return nullptr;
     return units;
 }
+// PD2's room rolls, DS1 presets and Ancient statues share this dispatcher.
+// It finalizes unique life and tier modifiers after construction returns.
+using EventSpawn = UnitAny* (__fastcall*)(void*, int, int, int, int, int, int);
+EventSpawn originalEventSpawn = nullptr;
+UnitAny* __fastcall SpawnEventMonster(void* game, int area, int x, int y,
+    int monster, int mode, int flags) {
+    if (game && game == zoneGame && UberArena(area) && zoneSlots[area].configured)
+        return RoguelikeUber::OnHell(game, originalEventSpawn, game, area, x, y, monster, mode, flags);
+    return originalEventSpawn(game, area, x, y, monster, mode, flags);
+}
+// D2Game rebuilds attack rating and damage on mode changes, long after
+// spawn. A Normal recalculation would undo the Hell attack stats.
+using MonsterAttack = void (__stdcall*)(UnitAny*, int);
+MonsterAttack originalMonsterAttack = nullptr;
+void __stdcall RefreshMonsterAttack(UnitAny* unit, int mode) {
+    void* game = runGame.load(std::memory_order_acquire);
+    const int area = runStage.load(std::memory_order_acquire);
+    if (game && game == zoneGame && UberArena(area) && unit && unit->dwType == UNIT_MONSTER &&
+        unit->pPath && unit->pPath->pRoom1 && unit->pPath->pRoom1->pRoom2 &&
+        unit->pPath->pRoom1->pRoom2->pLevel &&
+        unit->pPath->pRoom1->pRoom2->pLevel->dwLevelNo == static_cast<DWORD>(area) &&
+        FindServerMonster(game, unit->dwUnitId) == unit && ServerSpawns::IsRunHostile(unit))
+        return RoguelikeUber::OnHell(game, originalMonsterAttack, unit, mode);
+    originalMonsterAttack(unit, mode);
+}
 bool InstallArenaActLookup(std::string& error) {
     if (actLookupInstalled) return true;
     if (!LabProfile::VerifyCommon(error)) return false;
@@ -5702,6 +5727,24 @@ bool InstallArenaActLookup(std::string& error) {
         sands[3] != 80 || sands[6] != 80 || sands[9] != 4000 || sands[10] != 1900) {
         error = "unrecognized Forgotten Sands level initializer or rectangle"; return false;
     }
+    if (!LabProfile::VerifyMod(error)) return false;
+    const auto mod = GetModuleHandleA("ProjectDiablo.dll");
+    auto* eventSpawn = mod ? reinterpret_cast<BYTE*>(mod) + 0x38a0d0 : nullptr;
+    const BYTE eventCode[] = {0x55, 0x8b, 0xec, 0x53, 0x56, 0x8b, 0x75, 0x0c, 0x57};
+    if (!eventSpawn || !Readable(eventSpawn, sizeof(eventCode)) ||
+        memcmp(eventSpawn, eventCode, sizeof(eventCode))) {
+        error = "unrecognized PD2 event monster dispatcher"; return false;
+    }
+    if (!LabProfile::VerifyServer(error)) return false;
+    const auto server = GetModuleHandleA("D2Game.dll");
+    auto* attack = server ? reinterpret_cast<BYTE*>(server) + 0x77240 : nullptr;
+    const BYTE attackCode[] = {0x83, 0xec, 0x68, 0x55, 0x8b, 0x6c, 0x24, 0x70, 0x85, 0xed};
+    if (!attack || !Readable(attack, sizeof(attackCode)) ||
+        memcmp(attack, attackCode, sizeof(attackCode))) {
+        error = "unrecognized monster attack initializer"; return false;
+    }
+    originalMonsterAttack = reinterpret_cast<MonsterAttack>(attack);
+    originalEventSpawn = reinterpret_cast<EventSpawn>(eventSpawn);
     originalInitArenaLevel = reinterpret_cast<InitArenaLevel>(initialize);
     originalRoomPresets = reinterpret_cast<RoomPresets>(presets);
     originalActLookup = reinterpret_cast<ActLookup>(const_cast<BYTE*>(entry));
@@ -5735,6 +5778,10 @@ bool InstallArenaActLookup(std::string& error) {
     const DWORD endError = GetLastError();
     CloseHandle(snapshot);
     if (!ok || endError != ERROR_NO_MORE_FILES ||
+        DetourAttach(reinterpret_cast<void**>(&originalMonsterAttack),
+            reinterpret_cast<void*>(RefreshMonsterAttack)) != NO_ERROR ||
+        DetourAttach(reinterpret_cast<void**>(&originalEventSpawn),
+            reinterpret_cast<void*>(SpawnEventMonster)) != NO_ERROR ||
         DetourAttach(reinterpret_cast<void**>(&originalInitArenaLevel),
             reinterpret_cast<void*>(InitArenaLevelHook)) != NO_ERROR ||
         DetourAttach(reinterpret_cast<void**>(&originalRoomPresets),
@@ -7379,11 +7426,17 @@ json ConfigureZone(void* game, UnitAny* player, const Pending& request,
         memset(replacement.nObjGroup, 0, sizeof(replacement.nObjGroup));
         memset(replacement.nObjPrb, 0, sizeof(replacement.nObjPrb));
     }
+    const bool stockUber = UberArena(zone.level);
     replacement.dwNumMon = ordinary && !zone.resumeCleared ?
         zone.monsterClassCount * 0x01010101 : 0;
     for (unsigned difficulty = 0; difficulty < 3; ++difficulty) {
-        replacement.wMonLvl[difficulty] = static_cast<WORD>(zone.monsterLevel);
-        replacement.wMonLvlEx[difficulty] = static_cast<WORD>(zone.monsterLevel);
+        if (!stockUber) {
+            replacement.wMonLvl[difficulty] = static_cast<WORD>(zone.monsterLevel);
+            replacement.wMonLvlEx[difficulty] = static_cast<WORD>(zone.monsterLevel);
+        } else {
+            replacement.wMonLvl[difficulty] = baseline.wMonLvl[2];
+            replacement.wMonLvlEx[difficulty] = baseline.wMonLvlEx[2];
+        }
         replacement.dwMonDen[difficulty] = zone.resumeCleared ? 0 : zone.density;
     }
     for (unsigned index = 0; index < 25; ++index) {
@@ -7428,16 +7481,16 @@ json ConfigureZone(void* game, UnitAny* player, const Pending& request,
     // Automated choices apply stock density affixes to the highest eligible
     // vanilla area density. Explicit/test zones keep their absolute density.
     // Suppress both native population sources, including map-added packs.
-    if (zone.resumeCleared) mapAffixes = {};
+    if (zone.resumeCleared || stockUber) mapAffixes = {};
+    const int regionLevel = stockUber ? baseline.wMonLvlEx[2] : zone.monsterLevel;
     const int baselineDensity = zone.resumeCleared ? 0 :
         ordinary && zone.depth && !zone.testOnly ?
             zone.densityBaseline : zone.density;
     *reinterpret_cast<DWORD*>(region + 0x2B8) = baselineDensity;
-    *reinterpret_cast<int*>(region + 0x2dc) = zone.monsterLevel;
-    *reinterpret_cast<int*>(region + 0x2e0) =
-        zone.monsterLevel - mapAffixes.areaLevel;
+    *reinterpret_cast<int*>(region + 0x2dc) = regionLevel;
+    *reinterpret_cast<int*>(region + 0x2e0) = regionLevel - mapAffixes.areaLevel;
     if (!ApplyMapContext(game, request.expectedEpoch, zone.level,
-            mapAffixes, replacement.dwMonDen[0], zone.monsterLevel, baselineDensity, imageError)) {
+            mapAffixes, replacement.dwMonDen[0], regionLevel, baselineDensity, imageError)) {
         *reinterpret_cast<DWORD*>(region + 0x2B8) = originalDensity;
         *reinterpret_cast<int*>(region + 0x2dc) = originalLevel;
         *reinterpret_cast<int*>(region + 0x2e0) = originalBaseLevel;
@@ -8850,7 +8903,8 @@ unsigned PortalImmunities(const sgptDataTable& table, const Pending::Zone& zone)
     const auto include = [&](int id) {
         if (id >= 0 && static_cast<DWORD>(id) < table.dwMonStatsRecs &&
             Readable(table.pMonStatsTxt + id, sizeof(MonStatsTxt)))
-            mask |= RoguelikeResistance::MonsterBases(table.pMonStatsTxt[id]).Immunities(zone.absoluteDepth);
+            mask |= RoguelikeResistance::MonsterBases(table.pMonStatsTxt[id]).Immunities(
+                UberArena(zone.level) ? 99 : zone.absoluteDepth);
     };
     if (BossZone(zone.kind)) {
         for (int id : RoguelikeBosses::Roster(zone.classId, zone.bossFormation)) include(id);
@@ -15168,11 +15222,6 @@ int CombatRunDepth(void* game, int area) {
     if (!zone.configured || zone.depth < 1 || zone.depth > 99 || !CombatZone(zone.kind)) return 0;
     return zone.absoluteDepth > 99 ? zone.absoluteDepth : zone.depth;
 }
-int UberRoot(void* game, int area) {
-    if (game != zoneGame || area < 13 || area > 254) return -1;
-    const auto& zone = zoneSlots[area];
-    return zone.configured && BossZone(zone.kind) ? zone.selectedClassId : -1;
-}
 bool PlayerOwnedMonster(const UnitAny* unit) {
     return unit->dwOwnerType == UNIT_PLAYER && ((unit->dwFlags2 & UNITFLAGEX_OWNED) ||
         (unit->dwOwnerId && unit->dwOwnerId != UINT32_MAX));
@@ -16359,7 +16408,7 @@ void ScaleRoguelikeDamage(void* game, UnitAny* attacker, UnitAny* defender,
     if (!game || runGame.load(std::memory_order_acquire) != game || level < 13 ||
         level > 254 || !zoneSlots[level].configured) return;
     ServerMonsters::FlushLateMonsters(game);
-    if ((!BossZone(zoneSlots[level].kind) && zoneSlots[level].absoluteDepth <= 50) ||
+    if (UberArena(level) || (!BossZone(zoneSlots[level].kind) && zoneSlots[level].absoluteDepth <= 50) ||
         !attacker || !defender ||
         !Readable(attacker, sizeof(UnitAny)) || !Readable(defender, sizeof(UnitAny)) ||
         !Readable(defender->pPath, sizeof(Path)) ||
@@ -16398,11 +16447,9 @@ void ScaleRoguelikeDamage(void* game, UnitAny* attacker, UnitAny* defender,
         nativeLevel = source.nativeLevel;
         break;
     }
-    const auto uber = RoguelikeUber::ForMonster(
-        IsBaneActor(zoneSlots[level], owner) ? -1 : UberRoot(game, level), owner->dwTxtFileNo);
     const bool twin = RoguelikeInvaders::IsHero(owner->dwTxtFileNo);
     const bool invader = twin || RoguelikeInvaders::CompanyFor(owner->dwTxtFileNo);
-    if (!nativeLevel && depth <= 99 && !uber.damageBP && !invader) return;
+    if (!nativeLevel && depth <= 99 && !invader) return;
     // Physical, fire, lightning, magic, cold, poison rate and burn rate.
     // Duration, drain, stun and other fields are not damage components.
     constexpr size_t components[] = {8, 0x10, 0x1c, 0x20, 0x24, 0x28, 0x14};
@@ -16418,7 +16465,7 @@ void ScaleRoguelikeDamage(void* game, UnitAny* attacker, UnitAny* defender,
                 nativeLevel / 2) / nativeLevel : original;
         if (value > INT_MAX) return;
         scaled[i] = invader && !projectile ? original :
-            RoguelikeUber::ScaleHit(static_cast<int>(value), depth, uber);
+            RoguelikeMonsterScaling::ScaleHit(static_cast<int>(value), depth);
         if (depth > 99 || invader) hitBefore[i] = static_cast<int>(value);
     }
     if (invader) {

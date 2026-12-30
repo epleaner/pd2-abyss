@@ -1,8 +1,22 @@
 #pragma once
 
-#include "RoguelikeMonsterScaling.h"
-
 namespace RoguelikeUber {
+#ifdef _MSC_VER
+// Pinned S14 server game difficulty. Only synchronous native callbacks run
+// in this scope. Restore the prior byte even for nested calls or SEH exits.
+template<class Function, class... Args>
+auto OnHell(void* game, Function fn, Args... args) -> decltype(fn(args...)) {
+    auto* difficulty = static_cast<unsigned char*>(game) + 0x6D;
+    const unsigned char saved = *difficulty;
+    __try {
+        *difficulty = 2;
+        return fn(args...);
+    } __finally {
+        *difficulty = saved;
+    }
+}
+#endif
+
 // S14 MonStats hcIdx. Each mini has its own arena; the other multi-boss
 // fights can be identified by any of their participating roots.
 enum class Encounter { None, Izual, Lilith, Duriel, Ancients, Tristram, DiabloClone, Lucion, Rathma };
@@ -22,40 +36,4 @@ constexpr Encounter Classify(int classId) noexcept {
     }
 }
 
-struct Bonuses {
-    int lifeBP;
-    int damageBP;
-    int ratingDefenseBP;
-};
-
-constexpr Bonuses RootBonuses(Encounter encounter) noexcept {
-    switch (encounter) {
-    case Encounter::Izual: case Encounter::Lilith: case Encounter::Duriel:
-        return {5000, 1500, 2000};
-    case Encounter::Ancients: return {10000, 2500, 3500};
-    case Encounter::Tristram: return {15000, 4000, 5000};
-    case Encounter::DiabloClone: return {30000, 6500, 7500};
-    case Encounter::Lucion: return {40000, 8500, 10000};
-    case Encounter::Rathma: return {50000, 10000, 12500};
-    default: return {};
-    }
-}
-
-// Call only for verified hostiles in the selected encounter. Summons,
-// unlike the two Void bosses, inherit half the *extra* bonus.
-constexpr Bonuses ForMonster(int selectedClassId, int monsterClassId) noexcept {
-    const Encounter encounter = Classify(selectedClassId);
-    if (encounter == Encounter::None) return {};
-    const auto bonus = RootBonuses(encounter);
-    if (Classify(monsterClassId) == encounter) return bonus;
-    return {bonus.lifeBP / 2, bonus.damageBP / 2, bonus.ratingDefenseBP / 2};
-}
-
-// Apply once on the server hit after native-level normalization, not on
-// weapon stats. Includes spell components and poison/burn rates, not lengths.
-constexpr int ScaleHit(int raw, int depth, Bonuses bonus) noexcept {
-    const int hit = RoguelikeMonsterScaling::ScaleHit(raw, depth);
-    return hit > 0 && bonus.damageBP ?
-        RoguelikeMonsterScaling::BoostRaw(hit, bonus.damageBP) : hit;
-}
 } // namespace RoguelikeUber
