@@ -12,7 +12,7 @@ import time
 
 from standalone import releases
 
-VERSION = 'v0.8.163'
+VERSION = 'v0.8.164'
 
 
 def _digest(path: Path) -> str:

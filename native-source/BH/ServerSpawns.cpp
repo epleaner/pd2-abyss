@@ -487,6 +487,8 @@ int runRootLevel = 0; // Current checkpoint, reached directly from town on resum
 void* runAreaUsageGame = nullptr;
 std::string runAreaUsageEpoch;
 std::array<bool, 255> runUsedAreas{}; // A used slot must pass retirement before re-entry.
+// A soft reset clears ZoneSlot, but not the client's generated level geometry.
+std::array<bool, 255> generatedTerrain{};
 std::array<bool, 255> runCleared{};
 std::array<bool, 255> runRetiredDestinations{}; // Rerolled away this round.
 std::array<bool, 255> runPopulationReady{};
@@ -1803,6 +1805,20 @@ __declspec(naked) void NpcActionsHook() {
         jmp dword ptr [originalNpcActions]
     }
 }
+using ShopCallback = int (__cdecl*)();
+ShopCallback originalGamble = nullptr, marketTrade = nullptr;
+int __cdecl OpenMarketGamble() {
+    // The shortcut calls Gamble directly, bypassing Gheed's edited menu row.
+    const int area = runStage.load(std::memory_order_acquire);
+    UnitAny* npc = D2CLIENT_GetCurrentInteractingNPC();
+    if (area >= 13 && area < 255 && runGame.load() &&
+        zoneSlots[area].kind == Pending::ZoneKind::Merchant &&
+        Readable(npc, sizeof(UnitAny)) && npc->dwType == UNIT_MONSTER &&
+        npc->dwTxtFileNo == RoguelikeGheed::kVendor &&
+        PortalArea(D2CLIENT_GetPlayerUnit(), area))
+        return marketTrade();
+    return originalGamble();
+}
 void* originalMarketCaption = nullptr;
 void* marketCaptionContinue = nullptr;
 DWORD marketCaptionFirst = 0;
@@ -2276,6 +2292,8 @@ bool InstallChoiceNames(std::string& error) {
         error = "unrecognized pinned S14 Gheed menu";
         return false;
     }
+    marketTrade = reinterpret_cast<ShopCallback>(gheedMenu->dwEntryFunc2);
+    originalGamble = reinterpret_cast<ShopCallback>(gheedMenu->dwEntryFunc3);
     if (!BindMarketHire(GetModuleHandleA("D2Game.dll"), client, common)) {
         error = "unrecognized native market hire bindings";
         return false;
@@ -2619,6 +2637,7 @@ bool InstallChoiceNames(std::string& error) {
         !AttachTreasureTowerCasts(gameImage, client) ||
         DetourAttach(&originalMonsterHeal, reinterpret_cast<void*>(MonsterHealHook)) != NO_ERROR ||
         DetourAttach(reinterpret_cast<void**>(&originalMarketBuy), reinterpret_cast<void*>(MarketBuyHook)) != NO_ERROR ||
+        DetourAttach(reinterpret_cast<void**>(&originalGamble), reinterpret_cast<void*>(OpenMarketGamble)) != NO_ERROR ||
         DetourAttach(&originalGheedCopy, reinterpret_cast<void*>(GheedCopyHook)) != NO_ERROR ||
         DetourAttach(&originalGheedCommit, reinterpret_cast<void*>(GheedCommitHook)) != NO_ERROR ||
         DetourAttach(reinterpret_cast<void**>(&originalMarketPrice), reinterpret_cast<void*>(MarketPriceHook)) != NO_ERROR ||
@@ -2672,6 +2691,7 @@ Chat originalClick = nullptr;
 // Only the pinned offline server's inventory (0x20), belt (0x26), and object (0x13) callbacks are replaced.
 Chat originalUseItem = nullptr;
 Chat originalUseBeltItem = nullptr;
+Chat nativePickup = nullptr;
 std::atomic<bool> hookPairReady{false};
 #include "RoguelikeUberTickets.inc"
 struct ArmedReroll {
@@ -4643,6 +4663,14 @@ json DropForgeToken(void* game, UnitAny* player, unsigned effect,
     }
     altarTokens[effect] = {id};
     TraceAltarTokens(game, player);
+    // Let the native inventory rules place the exact reward before bonus loot
+    // appears. No room (or a busy cursor) leaves the original scroll on the floor.
+    if (player->pInventory && !player->pInventory->pCursorItem) {
+        BYTE packet[13] = {0x16, UNIT_ITEM};
+        memcpy(packet + 5, &id, sizeof(id));
+        nativePickup(game, player, packet, sizeof(packet));
+        TraceAltarTokens(game, player);
+    }
     dropped["effect"] = effect;
     dropped["code"] = std::string(code, 3);
     return dropped;
@@ -7664,7 +7692,8 @@ json ConfigureZone(void* game, UnitAny* player, const Pending& request,
     const auto* preset = EventMap(zone);
     if (!preset && zone.kind == Pending::ZoneKind::Merchant) return Failure("missing Market act");
     if (preset) {
-        if (!TownPaletteLoader() || (!reuse && !PrepareEventMap(*table, zone.level, *preset, town)))
+        if (!TownPaletteLoader() || (!reuse && (generatedTerrain[zone.level] ||
+                !PrepareEventMap(*table, zone.level, *preset, town))))
             return Failure("installed event preset or palette unavailable");
         const auto& sourceRow = table->pLevelsTxt[preset->level];
         if (sourceRow.nPal > 4) return Failure("invalid event palette");
@@ -10069,6 +10098,7 @@ void CommitRunTransfer(const Pending& selected, int source, int destination) {
     runRouteNext[1] = runRootLevel = destination;
     runRouteParent[destination] = 1;
     runUsedAreas[destination] = true;
+    generatedTerrain[destination] = true;
     zoneSlots[destination].reusable = false;
     runRetiredDestinations.fill(false);
     std::lock_guard<std::mutex> lock(mutex);
@@ -12596,6 +12626,19 @@ bool InstallClick(std::string& error) {
     if (!server) { error = "offline server is not loaded"; return false; }
     auto* table = reinterpret_cast<Entry*>(reinterpret_cast<BYTE*>(server) + kPacketTableRva);
     Entry* click = table + 0x13;
+    Entry* pickup = table + 0x16;
+    // S14 replaces the stock 0x16 callback. Preserve its inventory handling.
+    const auto* pd2 = reinterpret_cast<const BYTE*>(GetModuleHandleA("ProjectDiablo.dll"));
+    if (!pd2) { error = "PD2 pickup module unavailable"; return false; }
+    const BYTE* pickupHandler = pd2 + 0x3943E0;
+    const BYTE pickupSignature[] = {0x55,0x8b,0xec,0x83,0xec,0x08,0x53,0x56,0x57,0x8b,0x7d,0x08,0x8b,0xf2};
+    if (!Readable(pickup, sizeof(Entry)) || pickup->flag != 1 ||
+        reinterpret_cast<const BYTE*>(pickup->callback) != pickupHandler ||
+        !Readable(pickupHandler, sizeof(pickupSignature)) ||
+        memcmp(pickupHandler, pickupSignature, sizeof(pickupSignature))) {
+        error = "unrecognized native item pickup callback"; return false;
+    }
+    nativePickup = pickup->callback;
     Entry* use = table + 0x20;
     Entry* beltUse = table + 0x26;
     const BYTE* clickHandler = reinterpret_cast<const BYTE*>(server) + 0xD0910;
@@ -14337,6 +14380,7 @@ json StartTownRun(void* game, UnitAny* player, bool automatic = false) {
         runAreaUsageGame = game;
         runAreaUsageEpoch = epoch;
         runUsedAreas.fill(false);
+        generatedTerrain.fill(false);
     }
     const json portalCleanup = RemoveRunOwnedObjects(game, player);
     if (!portalCleanup.value("ok", false)) {
@@ -14513,6 +14557,7 @@ json BeginRunResume(void* game, UnitAny* player, const Pending& entry,
             {"destination_level", rootLevel}, {"warp", warp}};
     }
     runUsedAreas[rootLevel] = true;
+    generatedTerrain[rootLevel] = true;
     runRouteNext[1] = rootLevel;
     runRouteParent[rootLevel] = 1;
     runBossKillWitness.store(false, std::memory_order_release);
@@ -16149,7 +16194,7 @@ RoguelikeProgression::OfferArenas AvailableOfferArenas(UnitAny* player,
                 EventMap(installed) == slot.preset;
         } else if (!available) continue;
         const auto tiles = layouts ? layouts->tiles[target] : AuthoredMapTiles(table, target);
-        const auto visit = !reusable ? ArenaVisit::Fresh :
+        const auto visit = !reusable && !generatedTerrain[target] ? ArenaVisit::Fresh :
             slot.absoluteDepth == previousDepth ? ArenaVisit::Previous : ArenaVisit::Retired;
         pool.Add({target, themed ? ArenaTheme(table, target) : 0u,
             layouts ? layouts->ids[target] : -1,
@@ -17852,12 +17897,15 @@ void ResetAreaUsage(bool leavingGame) {
         runAreaUsageGame = nullptr;
         runAreaUsageEpoch.clear();
         runUsedAreas.fill(false);
+        generatedTerrain.fill(false);
         return;
     }
     // Unloaded rooms can still contain inactive monsters. A death is not
     // retirement: keep uncleaned arenas unavailable for this game.
     for (size_t level = 0; level < runUsedAreas.size(); ++level)
-        if (level == 20 || zoneSlots[level].reusable) runUsedAreas[level] = false;
+        // Restoring a town's original DS1 cannot shrink its cached rectangle.
+        if (level == 20 || (zoneSlots[level].reusable && !zoneSlots[level].preset))
+            runUsedAreas[level] = false;
 }
 void RestoreRoguelikeZones(bool saveSnapshot) {
     ClearBaneLabels();
