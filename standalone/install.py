@@ -16,7 +16,7 @@ from urllib.error import URLError
 
 from standalone import mod_data_plan, release_signature, releases
 from standalone.releases import Package
-from standalone.telemetry import Decisions
+from standalone.telemetry import Decisions, Diagnostics
 from standalone.runtime import is_wine
 
 
@@ -481,6 +481,7 @@ def _lock(meta: Path):
 
 
 decisions = Decisions(lock=_lock, game_paths=lambda: _game_process_paths())
+diagnostics = Diagnostics(decisions.root.with_name("AbyssDiagnostics") if decisions.root else None)
 
 
 def _journal(meta: Path) -> tuple[Path, list[dict]]:
@@ -742,7 +743,7 @@ def _maximize_wine_game(process: subprocess.Popen) -> None:
 
 
 def launch(folder: Path, *, wine: bool = False, share: bool = False,
-           fullscreen: bool | None = None) -> int:
+           report_diagnostics: bool = False, fullscreen: bool | None = None) -> int:
     """Start the installed game; the player chooses Single Player."""
     folder = _selected_root(folder)
     if not (folder / _METADATA / _RECEIPT).is_file():
@@ -769,6 +770,8 @@ def launch(folder: Path, *, wine: bool = False, share: bool = False,
         with decisions.launching(state["version"], share=share) as options:
             process = subprocess.Popen([str(project / "Game.exe"), display, "-direct", "-txt"],
                                        cwd=project, close_fds=True, **options)
+        if report_diagnostics and state["version"].startswith("v"):
+            diagnostics.watch(process, state["version"], project / "abyss-debug.log")
         if share and decisions.enabled():
             decisions.after_exit(process)
     if wine:
@@ -777,7 +780,7 @@ def launch(folder: Path, *, wine: bool = False, share: bool = False,
 
 
 def play(folder: Path, *, wine: bool = False, share: bool = False,
-         fullscreen: bool | None = None) -> tuple[int, bool]:
+         report_diagnostics: bool = False, fullscreen: bool | None = None) -> tuple[int, bool]:
     """Recover, update and launch; preserve offline play for an existing install."""
     recover(folder)
     state = inspect(folder)
@@ -786,6 +789,9 @@ def play(folder: Path, *, wine: bool = False, share: bool = False,
     except (URLError, TimeoutError, ConnectionError):
         if not state.get("installed"):
             raise
-        return launch(folder, wine=wine, share=share, fullscreen=fullscreen), False
-    install(folder, package)
-    return launch(folder, wine=wine, share=share, fullscreen=fullscreen), True
+        online = False
+    else:
+        install(folder, package)
+        online = True
+    return launch(folder, wine=wine, share=share, report_diagnostics=report_diagnostics,
+                  fullscreen=fullscreen), online

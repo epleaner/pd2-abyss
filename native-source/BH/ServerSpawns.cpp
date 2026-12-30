@@ -1470,21 +1470,38 @@ MarketBuy originalMarketBuy = nullptr;
 // The stock-copy callback runs only AFTER native price and funds checks.
 // Observe the enclosing request so refusals before copy are visible too.
 static thread_local const char* gheedStage = nullptr;
+// Rearm on each interaction, even when the native shop reuses its inventory.
+std::atomic<int> gheedVisibleMask{-1};
 int __fastcall MarketBuyHook(void* game, UnitAny* player, BYTE* packet, int size) {
-    if (size != 17 || !packet || packet[0] != 0x32 || !player || player != runPlayer ||
-        !game || game != runGame.load() || !MarketActive(runStage.load()))
+    if (!game || game != runGame.load() || !player || player != runPlayer)
         return originalMarketBuy(game, player, packet, size);
+    if (size != 17 || !packet || packet[0] != 0x32) {
+        if (MarketActive(runStage.load()))
+            AbyssTrace("market.unrecognized_buy", player, "bytes=" + std::to_string(size), false);
+        return originalMarketBuy(game, player, packet, size);
+    }
     DWORD npcId, stockId, flags, price;
     memcpy(&npcId, packet + 1, 4);
     memcpy(&stockId, packet + 5, 4);
     memcpy(&flags, packet + 9, 4);
     memcpy(&price, packet + 13, 4);
+    const int area = runStage.load();
     const int slot = gheedQuotes.Find(stockId);
-    if (slot < 0) {
-        UnitAny* npc = FindServerMonster(game, npcId);
-        if (!npc || npc->dwTxtFileNo != RoguelikeGheed::kVendor)
-            return originalMarketBuy(game, player, packet, size);
+    UnitAny* npc = FindServerMonster(game, npcId);
+    if (slot < 0 && (!npc || npc->dwTxtFileNo != RoguelikeGheed::kVendor)) {
+        if (!npc && MarketActive(area))
+            AbyssTrace("market.unknown_vendor", player, "npc=" + std::to_string(npcId) +
+                " stock=" + std::to_string(stockId), false);
+        return originalMarketBuy(game, player, packet, size);
     }
+    const bool active = MarketActive(area);
+    char request[192];
+    snprintf(request, sizeof(request),
+        "npc=%lu vendor=%d stock=%lu slot=%d price=%lu expected=%u active=%d sold_mask=%u",
+        npcId, npc ? int(npc->dwTxtFileNo) : -1, stockId, slot, price,
+        RoguelikeGheed::kPrice, int(active), active ? zoneSlots[area].gheedSold : 0u);
+    AbyssTrace("gheed.request", player, request, false);
+    if (!active) return originalMarketBuy(game, player, packet, size);
     const DWORD pocket = D2COMMON_GetUnitStat(player, STAT_GOLD, 0);
     const DWORD bank = D2COMMON_GetUnitStat(player, STAT_GOLDBANK, 0);
     const bool cursor = player->pInventory && player->pInventory->pCursorItem;
@@ -1632,6 +1649,9 @@ void RecordMarketFill(void* trade, unsigned totalPlaced, DWORD tick) {
 void __stdcall StockFillHook(void* game, UnitAny* player, UnitAny* npc,
     void* trade) {
     if (!MarketStockCall(game, npc)) {
+        if (game && game == runGame.load() && Readable(npc, sizeof(UnitAny)) &&
+            npc->dwTxtFileNo == RoguelikeGheed::kVendor)
+            AbyssTrace("gheed.stock_bypass", nullptr, "npc=" + std::to_string(npc->dwUnitId), false);
         originalStockFill(game, player, npc, trade);
         return;
     }
@@ -1639,6 +1659,8 @@ void __stdcall StockFillHook(void* game, UnitAny* player, UnitAny* npc,
     // Never fall back to native random or permanent stock in an owned Market.
     const DWORD tick = GetTickCount();
     if (!Readable(player, sizeof(UnitAny)) || player->dwType != UNIT_PLAYER) {
+        if (npc->dwTxtFileNo == RoguelikeGheed::kVendor)
+            AbyssTrace("gheed.stock_rejected", nullptr, "invalid_player", false);
         RecordMarketFill(trade, 0, tick);
         return;
     }
@@ -1801,12 +1823,19 @@ const wchar_t* __fastcall MarketCaption(WORD stockLabel, DWORD record) {
             // on the client as it draws the tab, never in the server inventory.
             if (role == MerchantQuality::Merchant::Gheed && offset == 0 &&
                 Readable(npc->pInventory, sizeof(Inventory)) && npc->pInventory->pOwner == npc) {
+                int visible = 0;
                 for (UnitAny* offer = D2COMMON_GetItemFromInventory(npc->pInventory); offer;
                      offer = D2COMMON_GetNextItemFromInventory(offer)) {
-                    if (offer->pItemData && (offer->pItemData->dwFlags & ITEM_IDENTIFIED) &&
-                        gheedQuotes.Find(offer->dwUnitId) >= 0)
+                    if (!offer->pItemData) continue;
+                    const int slot = gheedQuotes.Find(offer->dwUnitId);
+                    if (slot < 0) continue;
+                    visible |= 1 << slot;
+                    if (offer->pItemData->dwFlags & ITEM_IDENTIFIED)
                         D2COMMON_SetItemFlag(offer, ITEM_IDENTIFIED, FALSE);
                 }
+                if (gheedVisibleMask.load() != visible && gheedVisibleMask.exchange(visible) != visible)
+                    AbyssTrace("gheed.display", player, "npc=" + std::to_string(npc->dwUnitId) +
+                        " offer_mask=" + std::to_string(visible), false);
             }
             static constexpr const wchar_t* captions[][4] = {
                 {L"Wands", L"Staves", L"Daggers", L"Supplies"},
@@ -10848,6 +10877,12 @@ json CompleteNonCombatZone(void* game, UnitAny* player, int level,
             json merchant = ServerMonsters::SpawnEventNpc(
                 game, player, classId, tile.x, tile.y);
             event["merchants"].push_back(merchant);
+            if (classId == RoguelikeGheed::kVendor) {
+                gheedVisibleMask.store(-1);
+                AbyssTrace("gheed.spawn", player, merchant.value("ok", false) ?
+                    "npc=" + std::to_string(merchant["unit_id"].get<DWORD>()) +
+                    " sold_mask=" + std::to_string(zone.gheedSold) : "failed", false);
+            }
             if (!merchant.value("ok", false)) {
                 event["ok"] = false;
                 event["status"] = "partial_market_event";
@@ -12279,7 +12314,19 @@ int __fastcall ClickHook(void* game, UnitAny* player, BYTE* packet, int size) {
     memcpy(&objectId, packet + 5, sizeof(objectId));
     const int activeLevel = runStage.load(std::memory_order_acquire);
     if (unitType == UNIT_MONSTER) {
+        bool gheed = false;
+        if (game && game == runGame.load() && player && player == runPlayer &&
+            activeLevel >= 13 && activeLevel < 255 &&
+            zoneSlots[activeLevel].kind == Pending::ZoneKind::Merchant) {
+            UnitAny* vendor = FindServerMonster(game, objectId);
+            gheed = vendor && vendor->dwTxtFileNo == RoguelikeGheed::kVendor;
+            if (gheed) gheedVisibleMask.store(-1);
+        }
         const int result = originalClick(game, player, packet, size);
+        if (gheed)
+            AbyssTrace("gheed.interact", player, "npc=" + std::to_string(objectId) +
+                " result=" + std::to_string(result) +
+                " active=" + std::to_string(MarketActive(activeLevel)), false);
         if (result == 0 && player && player == runPlayer &&
             game == runGame.load(std::memory_order_acquire) && zoneGame == game &&
             activeLevel >= 13 && activeLevel < 255 && runCleared[activeLevel] &&
