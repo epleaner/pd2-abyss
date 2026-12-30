@@ -43,16 +43,12 @@ jobs:
               error("Choose a published, stable release")
             else . end |
             (if env.TITLE != "" then env.TITLE else (.name // .tag_name) end) as $title |
-            (if env.SUMMARY != "" then env.SUMMARY else
-              ((.body // "") | gsub("\r"; "") |
-               if test("^## "; "m") then
-                 split("\n") | map(select(test("\\S")) |
-                   if startswith("## ") then "- **" + .[3:] + "**"
-                   elif test("^ *[-*] ") then "  " + .
-                   else . end
-                 ) | join("\n")
-               else . end)
-            end) as $notes |
+            ((if env.SUMMARY != "" then env.SUMMARY else (.body // "") end) |
+              gsub("\r"; "") | split("\n") | map(
+                if startswith("## ") then "**" + .[3:] + "**"
+                elif test("^\\s+[-*] ") then error("Use flat, self-contained patch note bullets")
+                else . end
+              ) | join("\n")) as $notes |
             if ($notes | length) == 0 then error("Expected patch note bullets or a summary") else . end |
             {
               allowed_mentions: {parse: []},
