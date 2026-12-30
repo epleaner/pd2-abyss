@@ -129,6 +129,7 @@ Action ObjectAction(int source, UnitAny* unit) {
     // Portals and tracked event objects must already have been retired. A
     // restored lookalike with a new GUID is not authority to delete it.
     if (klass == 60 || (kind == Kind::Forge && klass == 193) ||
+        (HasContainerStash(kind) && klass == kSanctuaryStashClass) ||
         (kind == Kind::Armory && IsArmoryRackClass(klass)) ||
         (kind == Kind::EvilUrns && klass == kEvilUrnClass) ||
         (kind == Kind::Imbue && klass == kImbueAltarClass) ||

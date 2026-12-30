@@ -106,8 +106,10 @@ bool PlanSummitContainers(Room1* current, UnitAny* player, int level, RunLayout&
 
 bool PlanArmoryLayout(Room1* current, UnitAny* player, int level, RunLayout& layout) {
     for (bool compact : {false, true}) {
-        if (PlanSummitContainers(current, player, level, layout, kArmoryRackCount,
+        if (PlanSummitContainers(current, player, level, layout, kArmoryRackCount + 1,
                 [compact](unsigned i, int step) {
+                    if (i == kArmoryRackCount)
+                        return RunTile{-2 * step, compact ? 0 : 2 * step};
                     const auto delta = RoguelikeSummitGeometry::ArmoryRackOffset(i, step, compact);
                     return RunTile{delta.x, delta.y};
                 })) return true;
@@ -245,7 +247,8 @@ json CreateSummitContainers(void* game, UnitAny* player, int level, const RunLay
     if (!unitNameInstalled || !containerChangeMode || !server ||
         !Readable(server + 0xE1D90, sizeof(signature)) ||
         memcmp(server + 0xE1D90, signature, sizeof(signature)) ||
-        layout.actorCount != N || kRunOwnedObjectCapacity - runOwnedObjectCount < N)
+        layout.actorCount != N + HasContainerStash(zoneSlots[level].kind) ||
+        kRunOwnedObjectCapacity - runOwnedObjectCount < N)
         return Failure("Summit container construction or operation binding unavailable");
     json objects = json::array();
     auto rollback = [&](const char* reason, bool uncertain = false) {

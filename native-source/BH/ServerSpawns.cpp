@@ -688,6 +688,9 @@ bool AttachAutomapOptions(BYTE* client) {
 // the player room for page 4. No other action sees Sanctuary as a town.
 DWORD waypointObjectId = 0; // Server-thread only, scoped to the current cleared room.
 constexpr int kSanctuaryStashClass = 267; // S14 bank, OperateFn 32.
+bool HasContainerStash(Pending::ZoneKind kind) {
+    return kind == Pending::ZoneKind::Armory || kind == Pending::ZoneKind::Imbue;
+}
 UnitAny* FindServerObject(void* game, DWORD id, DWORD expectedClass);
 using RoomInTown = BOOL (__stdcall*)(Room1*);
 RoomInTown nativeRoomInTown = nullptr;
@@ -701,6 +704,7 @@ BOOL __stdcall SanctuaryBankRoom(Room1* room) {
         if (level <= 0 || level >= 255 || !runStashIds[level] || !runCleared[level] ||
             (zoneSlots[level].kind != Pending::ZoneKind::Shrine &&
              zoneSlots[level].kind != Pending::ZoneKind::Merchant &&
+             !HasContainerStash(zoneSlots[level].kind) &&
              !(zoneSlots[level].waypointBoss && waypointObjectId)) ||
             !zoneGame || zoneGame != runGame.load() || !runPlayer || !room ||
             !room->pRoom2 || !room->pRoom2->pLevel ||
@@ -9344,7 +9348,8 @@ bool RollbackForgeObjects(void* game, UnitAny* player, int level,
 }
 bool RunObjectClass(DWORD id) {
     return id == 60 || id == 193 || IsWaypointClass(id) || id == kImbueAltarClass ||
-        id == kMalusClass || id == kEvilUrnClass || IsArmoryRackClass(id);
+        id == kMalusClass || id == kEvilUrnClass || IsArmoryRackClass(id) ||
+        id == kSanctuaryStashClass;
 }
 bool RecordRunOwnedObject(void* game, UnitAny* player, UnitAny* unit, int area) {
     if (!game || !player || !unit || area < 1 || area >= 255 ||
@@ -10512,10 +10517,10 @@ bool PlanNonCombatLayout(UnitAny* player, int level, const ZoneSlot& zone, RunLa
             });
     case Kind::Malus: return true; // CreateMalusEvent plans around the Smith's native AutoPos landing.
     case Kind::TreasureFallen: return PlanTreasureFallenLayout(room, player, level, layout);
-    case Kind::Imbue: return PlanSummitContainers(room, player, level, layout, 1,
-        [](unsigned, int) {
+    case Kind::Imbue: return PlanSummitContainers(room, player, level, layout, 2,
+        [](unsigned i, int) {
             constexpr auto forge = RoguelikeSummitGeometry::kHellforgeOffset;
-            return RunTile{forge.x, forge.y};
+            return RunTile{forge.x + (i ? 5 : 0), forge.y};
         });
     default: return false;
     }
@@ -10633,11 +10638,6 @@ json CompleteNonCombatZone(void* game, UnitAny* player, int level,
                 }
             }
         }
-        if (event.value("ok", false)) {
-            json stash = CreateRunStash(game, level, layout.actorRooms[4], layout.actors[4]);
-            if (!stash.value("ok", false)) event = std::move(stash);
-            else event["stash"] = std::move(stash);
-        }
     } else if (zone.kind == Pending::ZoneKind::Chest) {
         event = {{"ok", true}, {"status", "chests_spawned"},
             {"chests", json::array()}};
@@ -10666,6 +10666,18 @@ json CompleteNonCombatZone(void* game, UnitAny* player, int level,
         event = CreateEvilUrnsEvent(game, player, level, zone, layout);
     } else if (zone.kind == Pending::ZoneKind::Shrine) {
         event = CreateSanctuaryEvent(game, player, level, zone, layout);
+    }
+    if (event.value("ok", false) &&
+        (zone.kind == Pending::ZoneKind::Merchant || HasContainerStash(zone.kind))) {
+        const unsigned bank = layout.actorCount - 1;
+        json stash = CreateRunStash(game, level, layout.actorRooms[bank], layout.actors[bank]);
+        if (!stash.value("ok", false)) event = std::move(stash);
+        else if (HasContainerStash(zone.kind) && !RecordRunOwnedObject(game, player,
+                FindServerObject(game, runStashIds[level], kSanctuaryStashClass), level)) {
+            // Retire with the racks or forge before the leased rooms unload.
+            event = Failure("event stash ownership uncertain");
+            event["cleanup_uncertain"] = true;
+        } else event["stash"] = std::move(stash);
     }
     if (forge) AbyssTrace("altar.lecterns", player,
         event.value("status", std::string("failed")) + " " + event.value("error", std::string()));
@@ -10702,7 +10714,8 @@ json CompleteNonCombatZone(void* game, UnitAny* player, int level,
     if (zone.kind == Pending::ZoneKind::Merchant)
         marketSaleLimit.store(MarketSaleLimit(zone.depth), std::memory_order_release);
     event["choices_open"] = OfferNonCombatExits(game, level, zone, layout);
-    PlaceEarlySupplies(game, player, level, event, &layout);
+    if (zone.kind == Pending::ZoneKind::Shrine)
+        PlaceEarlySupplies(game, player, level, event, &layout);
     return event;
 }
 bool InitializeZoneLoot(void* game, UnitAny* player, int level,
