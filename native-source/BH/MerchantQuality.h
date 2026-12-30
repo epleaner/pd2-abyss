@@ -82,11 +82,11 @@ constexpr bool ForbiddenCode(std::uint32_t code) {
          (second == 'j' && third == 'w'));
 }
 enum class Merchant : std::uint8_t {
-    Akara, Charsi, ClassSpecialist, Runeword, Craft, Gheed, Kashya
+    Akara, Charsi, ClassSpecialist, Runeword, Craft, Gheed, Malah, Kashya
 };
 enum class NpcClass : int {
     Gheed = 147, Akara = 148, Kashya = 150, Charsi = 154,
-    Alkor = 254, Larzuk = 511, Anya = 512
+    Alkor = 254, Larzuk = 511, Anya = 512, Malah = 513
 };
 // Gheed and Kashya keep their native map-event and hireling identities.
 constexpr int NpcClassForMerchant(Merchant merchant) {
@@ -97,6 +97,7 @@ constexpr int NpcClassForMerchant(Merchant merchant) {
     case Merchant::Runeword: return static_cast<int>(NpcClass::Larzuk);
     case Merchant::Craft: return static_cast<int>(NpcClass::Alkor);
     case Merchant::Gheed: return static_cast<int>(NpcClass::Gheed);
+    case Merchant::Malah: return static_cast<int>(NpcClass::Malah);
     case Merchant::Kashya: return static_cast<int>(NpcClass::Kashya);
     }
     return -1;
@@ -401,6 +402,10 @@ constexpr unsigned ShopRarePercent(int depth) {
     return 5u + 75u * static_cast<unsigned>(level - 1) / 98u;
 }
 
+constexpr bool UniqueJewelry(Merchant role, Category category, int depth, int roll) {
+    return role == Merchant::Craft && category == Category::Jewelry && depth >= 70 && roll == 99;
+}
+
 constexpr bool IsSocketableBase(Category category) {
     return category == Category::SocketableWeaponBase ||
         category == Category::SocketableArmorBase;
@@ -421,12 +426,12 @@ constexpr int CraftStoreTab(Category category) {
     case Category::GeneralWeapon:
     case Category::ThrowingKnife:
     case Category::ClassWeapon:
-    case Category::ClassSpecialWeapon: return 1;
+    case Category::ClassSpecialWeapon:
     case Category::Armor:
     case Category::ClassArmor:
     case Category::ClassOffhand:
-    case Category::Circlet: return 2;
-    case Category::Charm:
+    case Category::Circlet: return 1;
+    case Category::Charm: return 2;
     case Category::Jewelry: return 3;
     default: return -1;
     }
@@ -462,6 +467,7 @@ constexpr int StoreTab(Merchant merchant, Category category) {
         break;
     case Merchant::Craft:
         return CraftStoreTab(category);
+    case Merchant::Malah: return -1; // Only exact quest stock, never random bases.
     case Merchant::Kashya:
         if (category == Category::Hireling) return 0;
         break;
@@ -479,7 +485,8 @@ constexpr bool MayStockItem(Merchant merchant, Category category,
         !AllowsQuality(category, quality))
         return false;
     if (merchant == Merchant::Craft && category == Category::Charm)
-        return itemCode == ItemTypeCode('c', 'm', '3', ' ') && quality == 4;
+        return quality == 4 && (itemCode == ItemTypeCode('c', 'm', '1', ' ') ||
+            itemCode == ItemTypeCode('c', 'm', '2', ' ') || itemCode == ItemTypeCode('c', 'm', '3', ' '));
     if (merchant == Merchant::ClassSpecialist && IsClassGear(category) &&
         (itemClass < 0 || itemClass != playerClass))
         return false;

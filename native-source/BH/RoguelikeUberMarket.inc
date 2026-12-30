@@ -4,10 +4,19 @@ namespace UberMarket {
 constexpr std::uint32_t Code(const char (&text)[5]) {
     return MerchantQuality::ItemTypeCode(text[0], text[1], text[2], text[3]);
 }
+constexpr unsigned kMalah = static_cast<unsigned>(MerchantQuality::NpcClass::Malah);
+inline bool HasMalah(std::string_view character, int area, int depth) {
+    auto random = RoguelikeEssences::Random(character, area, depth, 0x4d414c48);
+    return random() % 100 < 5;
+}
 struct Ingredient {
     std::uint32_t code;
     unsigned price;
 };
+constexpr std::array<Ingredient, 4> kQuestItems{{
+    {Code("ysk "), 500000}, {Code("yhp "), 250000},
+    {Code("yat "), 500000}, {Code("yrs "), 500000}
+}};
 constexpr Ingredient pool[] = {
     {Code("pk1 "), 3000000}, {Code("pk2 "), 3000000}, {Code("pk3 "), 3000000},
     {Code("ubaa"), 3000000}, {Code("ubab"), 3000000}, {Code("ubac"), 3000000},

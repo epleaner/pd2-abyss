@@ -566,6 +566,16 @@ constexpr bool ThrowingWeapon(std::string_view type) noexcept {
     return type == "tkni" || type == "taxe" || type == "jave" || type == "ajav";
 }
 
+constexpr int kFacetDepth = 70;
+constexpr int kFacetLevel = 85; // S14 UniqueItems, all eight Rainbow Facets.
+constexpr unsigned kFacetChanceBP = 500;
+constexpr bool MarketFacet(int depth, int roll) noexcept {
+    return depth >= kFacetDepth && roll >= 0 && roll < 5;
+}
+constexpr int JewelLevel(int level, int quality) noexcept {
+    return quality == 7 && level < kFacetLevel ? kFacetLevel : level;
+}
+
 constexpr int AccessoryQuality(BaseKind kind, int level, unsigned roll, int magicFind,
     int absoluteDepth = 0) noexcept {
     const unsigned progress = level <= 1 ? 0 : level >= 60 ? 59 : unsigned(level - 1);
@@ -581,7 +591,7 @@ constexpr int AccessoryQuality(BaseKind kind, int level, unsigned roll, int magi
     }
     if (kind == BaseKind::Charm)
         return roll < namedChance(300 * progress / 59) ? 7 : 4;
-    const unsigned unique = namedChance(100 * progress / 59);
+    const unsigned unique = absoluteDepth >= kFacetDepth ? namedChance(kFacetChanceBP) : 0;
     if (roll < unique) return 7;
     return roll < unique + WithMagicFind(500 + 3000 * progress / 59, magicFind) ? 6 : 4;
 }

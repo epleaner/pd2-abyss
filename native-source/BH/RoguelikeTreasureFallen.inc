@@ -204,7 +204,7 @@ bool SuppressTreasureFallenDrop(void* game, Drop* drop) {
 }
 
 // Exact misc codes only. Runes share Socketables' boosted weights and ceiling;
-// jewels roll genuine native magic/rare affixes. The other rewards are the
+// jewels can also roll a Rainbow Facet. The other rewards are the
 // actual S14 Puzzlepiece, Demonic Cube (imrn, NOT box), and craft infusions.
 DWORD TreasureFallenRewardCode(int itemLevel, std::minstd_rand& random, int absoluteDepth) {
     using MerchantQuality::ItemTypeCode;
@@ -240,12 +240,18 @@ void SpillTreasureFallen(void* game, UnitAny* player, UnitAny* runner, ZoneSlot&
             continue;
         }
         const bool jewel = code == MerchantQuality::ItemTypeCode('j','e','w',' ');
-        const int quality = jewel ? (random() % 100 < RoguelikeLoot::DepthReward(
+        const bool facet = jewel && zone.absoluteDepth >= RoguelikeLoot::kFacetDepth &&
+            std::uniform_int_distribution<unsigned>(0, RoguelikeLoot::kBasisPoints - 1)(random) <
+                RoguelikeLoot::kFacetChanceBP;
+        const int quality = facet ? 7 : jewel ? (random() % 100 < RoguelikeLoot::DepthReward(
             25, zone.absoluteDepth, 100) ? 6 : 4) : 2;
         // DropRunMisc authenticates the misc-table index, uses the original
         // constructor, and rechecks actual base, quality and ground mode.
-        const json item = DropRunMisc(game, player, runner, level, random(), base->szCode,
-            nullptr, nullptr, quality, jewel);
+        const json item = facet ? DropRunReward(game, player, RoguelikeLoot::JewelLevel(level, 7),
+            MarketCharacterLevel(), 7, false, random(), false, runner,
+            RoguelikeLoot::BaseKind::Jewel, 0, false, nullptr, 0, false, true) :
+            DropRunMisc(game, player, runner, level, random(), base->szCode,
+                nullptr, nullptr, quality, jewel);
         if (!item.value("ok", false)) {
             ++runDropFailureCount;
             runDropError = item.value("error", "Treasure Fallen reward placement failed");

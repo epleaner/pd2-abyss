@@ -146,6 +146,7 @@ struct Pending {
         bool essenceStocked = false;
         bool uberSold = false;
         unsigned gheedSold = 0;
+        unsigned malahSold = 0;
         bool resumeCleared = false;
         bool replayCombat = false;
         int densityBaseline = 0;
@@ -280,6 +281,7 @@ struct ZoneSlot {
     RoguelikeEssences::MarketOffer essenceOffer{};
     UberMarket::Offer uberOffer{};
     unsigned gheedSold = 0;
+    unsigned malahSold = 0;
     json bossEssence;
     RoguelikeAffixes::Roll affixes{};
     Pending::ZoneKind kind = Pending::ZoneKind::Monster;
@@ -1004,6 +1006,7 @@ MarketStorePage originalMarketStorePage = nullptr;
 // shared client/server quote routine. Never use a server pointer on the UI thread.
 std::atomic<std::uint64_t> essenceQuoteId{0};
 RoguelikeGheed::Quotes gheedQuotes{};
+RoguelikeGheed::Quotes malahQuotes{};
 std::array<std::atomic<DWORD>, MerchantQuality::kStarterStock.size()> starterQuoteIds{};
 void ClearStarterQuotes() {
     for (auto& id : starterQuoteIds) id.store(0, std::memory_order_release);
@@ -1021,6 +1024,11 @@ using MarketPrice = DWORD (__stdcall*)(UnitAny*, UnitAny*, DWORD, void*, DWORD, 
 MarketPrice originalMarketPrice = nullptr;
 DWORD __stdcall MarketPriceHook(UnitAny* player, UnitAny* item, DWORD difficulty,
     void* quest, DWORD vendor, DWORD transaction) {
+    if (!transaction && vendor == UberMarket::kMalah && item && item->dwType == UNIT_ITEM) {
+        const int slot = malahQuotes.Find(item->dwUnitId);
+        if (slot >= 0 && static_cast<unsigned>(slot) < UberMarket::kQuestItems.size())
+            return UberMarket::kQuestItems[slot].price;
+    }
     if (!transaction && vendor == RoguelikeGheed::kVendor && item &&
         item->dwType == UNIT_ITEM && gheedQuotes.Find(item->dwUnitId) >= 0)
         return RoguelikeGheed::kPrice;
@@ -1105,6 +1113,10 @@ void* marketFallbackPageNext = nullptr;
 void* marketAlternateFallbackPage = nullptr;
 void* marketAlternateFallbackPageNext = nullptr;
 bool MarketMerchantRole(DWORD npcClass, MerchantQuality::Merchant& role) {
+    if (npcClass == UberMarket::kMalah) {
+        role = MerchantQuality::Merchant::Malah;
+        return true;
+    }
     if (npcClass == static_cast<DWORD>(MerchantQuality::NpcClass::Kashya)) {
         role = MerchantQuality::Merchant::Kashya;
         return true;
@@ -1146,6 +1158,7 @@ BYTE MarketPlacementPage(UnitAny* item, BYTE nativePage) {
     if (!stockMarketNpc || !MarketMerchantRole(stockMarketNpc->dwTxtFileNo, role) ||
         !IsCustomMarketRole(role))
         return MarketRejectsResale(item) ? 0xff : nativePage;
+    if (role == MerchantQuality::Merchant::Malah) return 0;
     if (UberMarket::constructing) return static_cast<BYTE>(RoguelikeEssences::MarketPage(role));
     const int tab = MarketTabForStockItem(item, role);
     return tab >= 0 && tab <= 3 ? static_cast<BYTE>(tab) : 0xff;
@@ -1181,6 +1194,10 @@ BYTE __stdcall MarketStorePageHook(UnitAny* item) {
     if (Readable(item, sizeof(UnitAny)) && item->dwType == UNIT_ITEM) {
         const ItemsTxt* base = D2COMMON_GetItemText(item->dwTxtFileNo);
         if (Readable(base, sizeof(ItemsTxt))) {
+            if (MarketActive(runStage.load(std::memory_order_acquire)) &&
+                (malahQuotes.Find(item->dwUnitId) >= 0 ||
+                 (stockMarketNpc && stockMarketNpc->dwTxtFileNo == UberMarket::kMalah &&
+                  stockMarketPlayer == runPlayer))) return 0;
             if (MerchantQuality::ForbiddenCode(base->dwcode)) return 0xff;
             if (UberMarket::Price(base->dwcode) && MarketActive(runStage.load(std::memory_order_acquire))) {
                 MerchantQuality::Merchant role{};
@@ -1226,7 +1243,7 @@ int MarketCharacterLevel() {
         D2COMMON_GetUnitStat(runPlayer, STAT_LEVEL, 0) : 0;
 }
 bool RoguelikeMarketVendor(DWORD vendorId) {
-    return vendorId == static_cast<DWORD>(MerchantQuality::NpcClass::Kashya) ||
+    return vendorId == UberMarket::kMalah || vendorId == static_cast<DWORD>(MerchantQuality::NpcClass::Kashya) ||
         MerchantQuality::IsRandomMerchantNpcClass(static_cast<int>(vendorId));
 }
 // The pinned S13 RNG returns values in [lower, upper); upper is exclusive.
@@ -1291,7 +1308,8 @@ bool SelectMarketRoles(void* game, const ZoneSlot& zone,
 bool MarketStockCall(void* game, UnitAny* npc) {
     if (!game || game != runGame.load(std::memory_order_acquire) || zoneGame != game ||
         !Readable(npc, sizeof(UnitAny)) ||
-        !MerchantQuality::IsRandomMerchantNpcClass(static_cast<int>(npc->dwTxtFileNo)) ||
+        (npc->dwTxtFileNo != UberMarket::kMalah &&
+         !MerchantQuality::IsRandomMerchantNpcClass(static_cast<int>(npc->dwTxtFileNo))) ||
         !Readable(npc->pPath, sizeof(Path)) ||
         !Readable(npc->pPath->pRoom1, sizeof(Room1)) ||
         !Readable(npc->pPath->pRoom1->pRoom2, sizeof(Room2)) ||
@@ -1506,6 +1524,14 @@ UnitAny* __stdcall GheedPurchase(void* game, UnitAny* player, UnitAny* npc,
     UnitAny* stock, DWORD price, WORD transaction) {
     if (npc && stock && npc->dwTxtFileNo != RoguelikeGheed::kVendor && MarketStockCall(game, npc)) {
         const auto* base = D2COMMON_GetItemText(stock->dwTxtFileNo);
+        if (npc->dwTxtFileNo == UberMarket::kMalah) {
+            const int slot = malahQuotes.Find(stock->dwUnitId);
+            if (slot < 0 || static_cast<unsigned>(slot) >= UberMarket::kQuestItems.size() ||
+                !base || base->dwcode != UberMarket::kQuestItems[slot].code ||
+                player != runPlayer || transaction || price != UberMarket::kQuestItems[slot].price ||
+                !stock->pItemData || stock->pItemData->pOwnerInventory != npc->pInventory)
+                return nullptr;
+        }
         const unsigned expected = base ? UberMarket::Price(base->dwcode) : 0;
         if (expected && (player != runPlayer || transaction || price != expected ||
             !UberMarket::Matches(npc->dwTxtFileNo, stock->dwUnitId) || !stock->pItemData ||
@@ -1579,6 +1605,7 @@ void __stdcall CommitGheedPurchase(UnitAny* stock) {
     const int slot = gheedQuotes.Find(stock->dwUnitId);
     AbyssTelemetry::Outcome(AbyssTelemetry::MarketBuy, slot + 1);
     gheedQuotes.Consume(stock->dwUnitId, zoneSlots[area].gheedSold);
+    malahQuotes.Consume(stock->dwUnitId, zoneSlots[area].malahSold);
     UberMarket::Commit(zoneSlots[area].uberOffer, stock->dwUnitId);
     if (gheedStage) gheedStage = "placed";
 }
@@ -1769,7 +1796,7 @@ const wchar_t* __fastcall MarketCaption(WORD stockLabel, DWORD record) {
             runGame.load(std::memory_order_acquire) && PortalArea(player, area) &&
             zoneSlots[area].kind == Pending::ZoneKind::Merchant &&
             Readable(npc, sizeof(UnitAny)) && npc->dwType == UNIT_MONSTER &&
-            MerchantQuality::RandomMerchantForNpcClass(npc->dwTxtFileNo, role)) {
+            MarketMerchantRole(npc->dwTxtFileNo, role) && IsCustomMarketRole(role)) {
             // Trade only sends identified items. Mask the temporary offers
             // on the client as it draws the tab, never in the server inventory.
             if (role == MerchantQuality::Merchant::Gheed && offset == 0 &&
@@ -1786,11 +1813,10 @@ const wchar_t* __fastcall MarketCaption(WORD stockLabel, DWORD record) {
                 {L"Armor", L"Weapons", L"Knives", L"Quivers"},
                 {L"Jewelry", L"Charms", L"Circlets", L"Class Gear"},
                 {L"Wpn Bases", L"Arm Bases", L"Gem/Jewel", L"Runes"},
-                {L"Crafting", L"Weapons", L"Armor", L"Jewelry"},
+                {L"Crafting", L"Gear", L"Charms", L"Jewelry"},
                 {L"Gamble", nullptr, nullptr, nullptr},
+                {L"Quests", nullptr, nullptr, nullptr},
             };
-            if (offset / 0x12 == 3 && MerchantQuality::SkillCharmPage(role,
-                    MerchantQuality::StockItemLevel(MarketStockDepth()))) return L"Skillers";
             if (const wchar_t* label = captions[static_cast<unsigned>(role)][offset / 0x12])
                 return label;
         }
@@ -3201,6 +3227,20 @@ int MarketTabForStockItem(UnitAny* item,
     if (!Readable(item->pItemData, sizeof(ItemData))) return -1;
     const int quality = item->pItemData->dwQuality;
     const ItemsTxt& base = stockMarketBases->pItemsTxt[baseId];
+    if (quality == 7 && stockMarketTypes &&
+        item->pItemData->dwFileIndex < stockMarketTypes->dwUniqItemsRecs &&
+        stockMarketTypes->pUniqueItemsTxt) {
+        const auto& row = stockMarketTypes->pUniqueItemsTxt[item->pItemData->dwFileIndex];
+        if (row.dwCode != base.dwcode || row.wLvl > item->pItemData->dwItemLevel) return -1;
+        if (role == MerchantQuality::Merchant::Runeword && MarketStockDepth() >= RoguelikeLoot::kFacetDepth &&
+            base.dwcode == MerchantQuality::ItemTypeCode('j','e','w',' ') &&
+            !memcmp(row.szName, "Rainbow Facet", sizeof("Rainbow Facet")))
+            return MerchantQuality::StoreTab(role, MerchantQuality::Category::Jewel);
+        if (role == MerchantQuality::Merchant::Craft && MarketStockDepth() >= 70 &&
+            (base.dwcode == MerchantQuality::ItemTypeCode('r','i','n',' ') ||
+             base.dwcode == MerchantQuality::ItemTypeCode('a','m','u',' ')))
+            return MerchantQuality::StoreTab(role, MerchantQuality::Category::Jewelry);
+    }
     if (quality == 2) {
         const auto* starter = constructingStarter ? constructingStarter : StarterQuote(item->dwUnitId);
         if (starter) return role == starter->merchant && base.dwcode == starter->code ? starter->tab : -1;
@@ -3243,10 +3283,6 @@ bool MarketRoleCandidateForBase(const D2ItemDataTbl* bases,
         return false;
     const auto category = MerchantQuality::ClassifyItem(
         role, facts, 2, base.dwcode);
-    if (role == MerchantQuality::Merchant::Craft &&
-        category == (MerchantQuality::SkillCharmPage(role, itemLevel) ?
-            MerchantQuality::Category::Jewelry : MerchantQuality::Category::Charm))
-        return false;
     // Throwing knives use native stack quantities; other stackable
     // equipment is excluded from the custom stock pool.
     if (baseId < equipmentCount && base.bstackable &&
@@ -3486,6 +3522,17 @@ bool FillMarketRoleStock(void* game, UnitAny* player, UnitAny* npc) {
         return FillGheedStock(game, npc, playerClass);
     const int itemLevel = MerchantQuality::StockItemLevel(depth);
     const auto& zone = zoneSlots[runStage.load(std::memory_order_acquire)];
+    if (role == MerchantQuality::Merchant::Malah) {
+        malahQuotes.Clear();
+        for (unsigned i = 0; i < UberMarket::kQuestItems.size(); ++i) {
+            if (zone.malahSold & (1u << i)) continue;
+            UnitAny* stock = CreateMarketStockItem(game, npc, UberMarket::kQuestItems[i].code, 2, itemLevel, depth);
+            if (!stock) return MarketEquipmentFailure("quest_placement_failed");
+            malahQuotes.ids[i].store(stock->dwUnitId, std::memory_order_release);
+            ++marketEquipmentDiagnostic.totalPlaced;
+        }
+        return true;
+    }
     if (zone.absoluteDepth == 2 && !StockStarterBases(game, npc, itemLevel, role)) return false;
     const auto& uber = zone.uberOffer;
     if (!UberMarket::Stock(uber, npc->dwUnitId, npc->dwTxtFileNo, [&](DWORD code) -> DWORD {
@@ -3528,8 +3575,7 @@ bool FillMarketRoleStock(void* game, UnitAny* player, UnitAny* npc) {
         unsigned freeCells = 0;
         UnitAny** cells = nullptr;
         if (!MarketGridFreeCells(npc->pInventory, page, freeCells, cells)) return false;
-        const bool freshJewelry = !MerchantQuality::SkillCharmPage(role, itemLevel) &&
-            freeCells == 100 && static_cast<int>(page) ==
+        const bool freshJewelry = freeCells == 100 && static_cast<int>(page) ==
             MerchantQuality::StoreTab(role, MerchantQuality::Category::Jewelry);
         marketEquipmentDiagnostic.freeCells = freeCells;
         if (!freeCells) continue;
@@ -3541,20 +3587,26 @@ bool FillMarketRoleStock(void* game, UnitAny* player, UnitAny* npc) {
             }
             return false;
         }();
-        const unsigned target = equipmentPage ? freeCells : (std::min)(20u, count);
+        const bool infusions = role == MerchantQuality::Merchant::Craft && page == 0;
+        const unsigned target = equipmentPage ? freeCells : infusions ? count * 10 : (std::min)(20u, count);
         unsigned placed = 0;
         unsigned remainingCandidates = count;
         bool normalPlaced = false, superiorPlaced = false;
         while (remainingCandidates && placed < target && freeCells) {
             // Reserve the jewel or extraction scroll before sampling the shared tab.
-            const int draw = remainingCandidates == count && priorityDraw[page] >= 0 ?
+            const int draw = !placed && remainingCandidates == count && priorityDraw[page] >= 0 ?
                 priorityDraw[page] :
                 MarketNativeRandom(seed, 0, static_cast<int>(remainingCandidates));
             if (draw < 0 || static_cast<unsigned>(draw) >= remainingCandidates)
                 return MarketEquipmentFailure("invalid_market_random");
             const MarketRoleCandidate& candidate = candidates[pageIndices[page][draw]];
             int quality = candidate.quality;
-            if (MerchantQuality::IsSocketableBase(candidate.category)) {
+            // Only the reserved first jewel gets a roll, not every grid cell.
+            if (!placed && candidate.category == MerchantQuality::Category::Jewel &&
+                role == MerchantQuality::Merchant::Runeword && depth >= RoguelikeLoot::kFacetDepth &&
+                RoguelikeLoot::MarketFacet(depth, MarketNativeRandom(seed, 0, 100))) {
+                quality = 7;
+            } else if (MerchantQuality::IsSocketableBase(candidate.category)) {
                 int randomQuality = 2;
                 if (candidate.superiorAllowed && normalPlaced && superiorPlaced) {
                     randomQuality = MarketNativeRandom(seed, 2, 4);
@@ -3567,14 +3619,17 @@ bool FillMarketRoleStock(void* game, UnitAny* player, UnitAny* npc) {
                 const int roll = MarketNativeRandom(seed, 0, 100);
                 if (roll < 0 || roll >= 100)
                     return MarketEquipmentFailure("invalid_market_random");
-                if (static_cast<unsigned>(roll) < MerchantQuality::ShopRarePercent(depth))
+                if (MerchantQuality::UniqueJewelry(role, candidate.category, depth, roll))
+                    quality = 7;
+                else if (static_cast<unsigned>(roll) < MerchantQuality::ShopRarePercent(depth))
                     quality = 6;
             }
-            if (!CreateMarketStockItem(game, npc, candidate.code,
-                    quality, itemLevel, depth)) {
-                // A failed rare roll must not eliminate the only eligible
+            const int stockLevel = candidate.category == MerchantQuality::Category::Jewel ?
+                RoguelikeLoot::JewelLevel(itemLevel, quality) : itemLevel;
+            if (!CreateMarketStockItem(game, npc, candidate.code, quality, stockLevel, depth)) {
+                // A failed rare or unique roll must not eliminate the only eligible
                 // base on an empty page. Its magic quality was prevalidated.
-                if (placed || quality != 6 || !CreateMarketStockItem(game, npc,
+                if (placed || (quality != 6 && quality != 7) || !CreateMarketStockItem(game, npc,
                         candidate.code, candidate.quality, itemLevel, depth)) {
                     std::swap(pageIndices[page][draw], pageIndices[page][--remainingCandidates]);
                     continue;
@@ -3583,8 +3638,12 @@ bool FillMarketRoleStock(void* game, UnitAny* player, UnitAny* npc) {
             }
             if (equipmentPage)
                 remainingCandidates = count;
-            else
+            else {
                 std::swap(pageIndices[page][draw], pageIndices[page][--remainingCandidates]);
+                // Draw every recipe once per round. Keep individual purchase prices.
+                if (infusions && !remainingCandidates && (placed + 1) % count == 0)
+                    remainingCandidates = count;
+            }
             if (quality == 2) normalPlaced = true;
             if (quality == 3) superiorPlaced = true;
             unsigned remaining = 0;
@@ -4771,9 +4830,11 @@ json DropRunCategory(void* game, UnitAny* player, UnitAny* monster,
         charmSize = static_cast<int>(
             RoguelikeLoot::CharmSizeForRewardIndex(entropy));
     const auto spawn = [&](int itemQuality, int selectedCharmSize) {
-        return DropRunReward(game, player, itemLevel, playerLevel,
+        const bool facet = kind == RoguelikeLoot::BaseKind::Jewel && itemQuality == 7;
+        const int level = facet ? RoguelikeLoot::JewelLevel(itemLevel, itemQuality) : itemLevel;
+        return DropRunReward(game, player, level, playerLevel,
             itemQuality, false, baseSeed, 0, monster, kind, selectedCharmSize,
-            false, nullptr, 0, false, false, combatRandom);
+            false, nullptr, 0, false, facet, combatRandom);
     };
     const auto noEligibleRewardBase = [](const json& drop) {
         return !drop.value("ok", false) &&
@@ -7642,6 +7703,7 @@ json ConfigureZone(void* game, UnitAny* player, const Pending& request,
     slot.essenceOffer.stocked = zone.essenceStocked;
     slot.uberOffer = {0, 0, zone.uberSold};
     slot.gheedSold = zone.gheedSold;
+    slot.malahSold = zone.malahSold;
     slot.bossEssence = nullptr;
     slot.affixes = zone.resumeCleared ? zone.affixes : mapAffixes;
     slot.kind = zone.kind;
@@ -7871,8 +7933,8 @@ bool TryMarketRows(const CollMap* map, const std::vector<BYTE>& occupied,
     const int x = entry.x, y = entry.y;
     RunLayout rows{};
     rows.portalRoom = layout.portalRoom;
-    rows.actorCount = 4;
-    rows.actors = {{{x - 8, y + 3}, {x - 4, y - 2}, {x, y - 6}, {x + 4, y - 9}}};
+    rows.actorCount = layout.actorCount;
+    rows.actors = {{{x - 8, y + 3}, {x - 4, y - 2}, {x, y - 6}, {x + 4, y - 9}, {x - 9, y - 4}}};
     rows.portals = {{{x - 3, y + 8}, {x + 4, y + 4}, {x + 8, y - 3}}};
     for (unsigned i = 0; i < rows.actorCount; ++i)
         if (!RunCandidateFree(map, occupied, rows.actors[i].x, rows.actors[i].y)) return false;
@@ -7957,7 +8019,7 @@ bool PlanRunLayoutFrom(Room1* room, const RunTile& entry, unsigned actorCount,
         const int y = map->dwPosGameY + int(cell / map->dwSizeGameX);
         // Keep the whole event in its courtyard or chamber, even when
         // the same Room1 also spans a distant corridor or another hall.
-        if ((actorCount == 4 || safeChestActors) &&
+        if ((actorCount == 4 || (actorCount == 5 && !forgeActors) || safeChestActors) &&
             (std::abs(x - entry.x) > 12 || std::abs(y - entry.y) > 12))
             continue;
         if (!RunCandidateFree(map, occupied, x, y)) continue;
@@ -7967,9 +8029,9 @@ bool PlanRunLayoutFrom(Room1* room, const RunTile& entry, unsigned actorCount,
     }
     if (candidates.size() < actorCount + layout.portals.size()) return false;
     if (actorCount && (maxX - minX < 12 || maxY - minY < 10)) return false;
-    if (actorCount == 4 && TryMarketRows(map, occupied, entry, layout, reachable, queue))
-        return true;
     layout.actorCount = actorCount;
+    if ((actorCount == 4 || (actorCount == 5 && !forgeActors)) &&
+        TryMarketRows(map, occupied, entry, layout, reachable, queue)) return true;
     const bool playerSouth = entry.y >= minY + (maxY - minY) / 2;
     const bool sanctuary = actorCount == 8 || actorCount == 9;
     const int actorY = minY + (maxY - minY) *
@@ -10460,7 +10522,7 @@ __declspec(naked) void __stdcall ResetMarketTradeRecord(void*, BYTE*, UnitAny*) 
         ret 12
     }
 }
-bool RefreshMarketInventory(void* game, const std::array<int, 4>& classes) {
+bool RefreshMarketInventory(void* game, const std::array<int, 5>& classes, unsigned actorCount) {
     auto* image = reinterpret_cast<BYTE*>(GetModuleHandleA("D2Game.dll"));
     if (!image) return false;
     const BYTE recordCode[] = {0x8b,0x91,0x24,0x1d,0x00,0x00,0x8b,0x52,0x04};
@@ -10478,9 +10540,10 @@ bool RefreshMarketInventory(void* game, const std::array<int, 4>& classes) {
     marketNpcLookupNative = image + 0xE03A0;
     constexpr unsigned inventoryOffset = 4, stockReady = 0x20,
         refreshPending = 0x27, lastNpcId = 0x40;
-    std::array<BYTE*, 3> records{};
-    std::array<UnitAny*, 3> previousNpcs{};
-    for (unsigned i = 0; i < records.size(); ++i) {
+    std::array<BYTE*, 5> records{};
+    std::array<UnitAny*, 5> previousNpcs{};
+    for (unsigned i = 0; i < actorCount; ++i) {
+        if (classes[i] == MerchantQuality::NpcClassForMerchant(MerchantQuality::Merchant::Kashya)) continue;
         BYTE* record = MarketTradeRecord(game, classes[i]);
         if (!Readable(record, 0x44)) return false;
         if (!record[stockReady]) continue;
@@ -10586,7 +10649,8 @@ bool PlanNonCombatLayout(UnitAny* player, int level, const ZoneSlot& zone, RunLa
     using Kind = Pending::ZoneKind;
     switch (zone.kind) {
     case Kind::Merchant: {
-        if (!PlanRunLayout(room, player, 4, layout, false)) return false;
+        const bool malah = UberMarket::HasMalah(runCharacterName, level, zone.absoluteDepth);
+        if (!PlanRunLayout(room, player, malah ? 5 : 4, layout, false)) return false;
         const RunTile entry{player->pPath->xPos, player->pPath->yPos};
         return PlanStash(room->pRoom2->pLevel, entry, entry, layout);
     }
@@ -10691,7 +10755,7 @@ json CompleteNonCombatZone(void* game, UnitAny* player, int level,
             runError = "native market role selection failed";
             return Failure(runError);
         }
-        std::array<int, 4> classes{};
+        std::array<int, 5> classes{};
         for (unsigned i = 0; i < roles.size(); ++i) {
             classes[i] = MerchantQuality::NpcClassForMerchant(roles[i]);
             if (classes[i] < 0) {
@@ -10702,19 +10766,23 @@ json CompleteNonCombatZone(void* game, UnitAny* player, int level,
         }
         classes[3] = MerchantQuality::NpcClassForMerchant(
             MerchantQuality::Merchant::Kashya);
-        if (!RefreshMarketInventory(game, classes)) {
+        classes[4] = UberMarket::kMalah;
+        const unsigned merchantCount = layout.actorCount - 1; // PlanStash reserves the final tile.
+        if (merchantCount > classes.size() || !RefreshMarketInventory(game, classes, merchantCount)) {
             runEncounters[level] = 3;
             runError = "native market inventory refresh unavailable";
             return Failure(runError);
         }
         essenceQuoteId.store(0, std::memory_order_release);
         UberMarket::Clear();
+        malahQuotes.Clear();
         gheedQuotes.Clear();
         ClearStarterQuotes();
         const unsigned essenceActor = classes[0] == RoguelikeGheed::kVendor ? 2 : 1;
         // Kashya remains the fixed fourth, hireling-only actor.
         unsigned actorIndex = 0;
-        for (int classId : classes) {
+        while (actorIndex < merchantCount) {
+            const int classId = classes[actorIndex];
             const RunTile& tile = layout.actors[actorIndex++];
             json merchant = ServerMonsters::SpawnEventNpc(
                 game, player, classId, tile.x, tile.y);
@@ -11376,6 +11444,7 @@ void CancelTownArm() {
     }
     essenceQuoteId.store(0, std::memory_order_release);
     UberMarket::Clear();
+    malahQuotes.Clear();
     gheedQuotes.Clear();
     ClearStarterQuotes();
     marketSaleLimit.store(0, std::memory_order_release);
@@ -12360,6 +12429,7 @@ int __fastcall ClickHook(void* game, UnitAny* player, BYTE* packet, int size) {
                         gheedQuotes.Clear();
                         ClearStarterQuotes();
                         UberMarket::Clear();
+                        malahQuotes.Clear();
                         monsterHealing.clear();
                         runStage.store(destination, std::memory_order_release);
                         if (UberArena(source)) SetUberEvent(game, 0, 0);
@@ -13067,6 +13137,7 @@ json ZoneSnapshot(const Pending::Zone& zone, bool cleared,
         result["essence_stocked"] = zone.essenceStocked;
         result["uber_sold"] = zone.uberSold;
         result["gheed_sold"] = zone.gheedSold;
+        result["malah_sold"] = zone.malahSold;
         if (zone.merchantRoleOverride) result["merchant_roles"] = zone.merchantRoleClasses;
     }
     if (zone.kind == Pending::ZoneKind::Imbue) result["imbue_spent"] = zone.imbueSpent;
@@ -13285,6 +13356,11 @@ bool ReadZoneSnapshot(const json& value, int expectedLevel, int legacyDepth,
         if (value.contains("essence_stocked")) {
             if (!value["essence_stocked"].is_boolean()) return false;
             zone.essenceStocked = value["essence_stocked"].get<bool>();
+        }
+        if (value.contains("malah_sold")) {
+            int sold = 0;
+            if (!SnapshotInteger(value, "malah_sold", 0, 15, sold)) return false;
+            zone.malahSold = static_cast<unsigned>(sold);
         }
         if (value.contains("gheed_sold")) {
             int sold = 0;
@@ -13880,6 +13956,7 @@ bool SaveRunSnapshot(void* game, UnitAny* player, std::string& error, bool liveS
             zone.essenceStocked = slot.essenceOffer.stocked;
             zone.uberSold = slot.uberOffer.sold;
             zone.gheedSold = slot.gheedSold;
+            zone.malahSold = slot.malahSold;
         }
         zone.reward = slot.reward;
         zone.bossSuperuniqueId = slot.bossSuperuniqueId;
@@ -17727,6 +17804,7 @@ void RestoreRoguelikeZones(bool saveSnapshot) {
     depthSnapshot.store({}, std::memory_order_release);
     essenceQuoteId.store(0, std::memory_order_release);
     UberMarket::Clear();
+    malahQuotes.Clear();
     gheedQuotes.Clear();
     ClearStarterQuotes();
     marketSaleLimit.store(0, std::memory_order_release);
