@@ -585,10 +585,11 @@ def _validated_row_templates(operations, baseline):
                         display_name == f"\u00ffc4{heading}\n\u00ffc3{effect}\u00ffc0")
                     is_uber_key = (re.fullmatch(r"(?:uml|usk)[123]", key) and cells.get("type") == "ubr"
                                    and display_name == "\u00ffc8" + cells["*name"])
+                    is_elite_reward = key in ("ysk", "yhp", "yat", "yrs") and cells.get("type") == "rxtr"
                     if not split_inscription and not is_uber_key and (
                             display_name != "\u00ffc4" + cells["*name"] or
-                            not (is_tome or is_inscription)):
-                        raise ValueError("Colored misc name requires the dedicated Tome or inscription type")
+                            not (is_tome or is_inscription or is_elite_reward)):
+                        raise ValueError("Colored misc name requires an approved item code, type and color")
                     _localized_text(display_name, "misc display name", 63,
                                     multiline=bool(split_inscription))
             for entry in operation["updates"]:
