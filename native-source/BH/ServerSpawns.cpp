@@ -2831,9 +2831,8 @@ GroundItemResult CreateGroundItem(void* game, UnitAny* player, const Pending& re
     drop.itemSeed = forceSockets ? socketSeed : request.seed;
     drop.generationFlags = RoguelikeLoot::DropGenerationFlags(forceSockets);
     if (forceEthereal) {
-        constexpr DWORD alwaysEthereal = 0x04;
         drop.generationFlags = (drop.generationFlags & ~RoguelikeLoot::kDropFlagNeverEthereal) |
-            alwaysEthereal;
+            RoguelikeLoot::kDropFlagAlwaysEthereal;
     }
     if (request.quality == 4 || request.quality == 6) {
         D2MagicAffixDataTbl* affixes = D2COMMON_10492_DATATBLS_GetMagicAffixDataTables();
@@ -3293,6 +3292,10 @@ bool MarketRoleCandidateForBase(const D2ItemDataTbl* bases,
             playerClass, quality, base.dwcode) ||
         !RewardQualityAllowed(bases, records, baseId, quality))
         return false;
+    if (MerchantQuality::IsSocketableBase(category) &&
+        !RoguelikeLoot::LarzukBase(depth, base.dwcode == base.dwnormcode,
+            base.dwcode == base.dwubercode, base.dwcode == base.dwultracode,
+            MaximumNativeSockets(bases, records, baseId, itemLevel))) return false;
     const bool superiorAllowed = MerchantQuality::IsSocketableBase(category) &&
         RewardQualityAllowed(bases, records, baseId, 3);
     const bool rareAllowed = MerchantQuality::IsEquipment(category) &&
@@ -4212,6 +4215,26 @@ int MarketSkillPrefix(DWORD* seed) {
 }
 UnitAny* RollNaturalDrop(void* game, Drop* drop, int flags, const ItemsTxt* base) {
     if (stockMarketNpc && stockMarketPlayer == runPlayer && base &&
+        stockMarketNpc->dwTxtFileNo == static_cast<DWORD>(MerchantQuality::NpcClass::Larzuk) &&
+        stockMarketBases && drop->baseId < stockMarketBases->nWeaponsTxtRecordCount +
+            stockMarketBases->nArmorTxtRecordCount && (drop->quality == 2 || drop->quality == 3)) {
+        const unsigned maximum = MaximumNativeSockets(stockMarketBases, stockMarketTypes,
+            drop->baseId, MerchantQuality::StockItemLevel(MarketStockDepth()));
+        DWORD* seed = MarketStoreSeed(game);
+        if (!seed || maximum < 2 || !setNativeItemStat) return nullptr;
+        const DWORD count = MarketNativeRandom(seed, 2, maximum + 1);
+        const bool eth = RoguelikeLoot::EtherealBase(*base, RoguelikeLoot::BaseSource::Larzuk,
+            MarketNativeRandom(seed, 0, 100));
+        drop->flags |= ITEM_HASSOCKETS;
+        drop->generationFlags = (drop->generationFlags & ~(RoguelikeLoot::kDropFlagNoSockets |
+            RoguelikeLoot::kDropFlagNeverEthereal | RoguelikeLoot::kDropFlagAlwaysEthereal)) |
+            RoguelikeLoot::kDropFlagAlwaysSockets | (eth ? RoguelikeLoot::kDropFlagAlwaysEthereal :
+                RoguelikeLoot::kDropFlagNeverEthereal);
+        UnitAny* stock = originalNaturalDrop(game, drop, flags);
+        if (stock) setNativeItemStat(stock, STAT_SOCKETS, count, 0);
+        return stock;
+    }
+    if (stockMarketNpc && stockMarketPlayer == runPlayer && base &&
         base->dwcode == MerchantQuality::ItemTypeCode('c','m','3',' ')) {
         MerchantQuality::Merchant role{};
         if (MarketMerchantRole(stockMarketNpc->dwTxtFileNo, role) &&
@@ -4515,6 +4538,34 @@ void DropChaseMaterial(void* game, UnitAny* player, UnitAny* monster,
     const json item = DropRunMisc(game, player, monster, 131, seed, code);
     if (!item.value("ok", false)) ReportRunDropFailure(game, player, item);
 }
+struct AltarTokenWatch {
+    DWORD id = 0;
+    int mode = -1, location = -1;
+};
+std::array<AltarTokenWatch, RoguelikeProgression::forgeEffectCount> altarTokens{};
+void TraceAltarTokens(void* game, UnitAny* player) {
+    for (unsigned effect = 0; effect < altarTokens.size(); ++effect) {
+        auto& watch = altarTokens[effect];
+        if (!watch.id) continue;
+        UnitAny* item = FindRolledItem(game, watch.id);
+        const auto* base = item && item->dwType == UNIT_ITEM ?
+            D2COMMON_GetItemText(item->dwTxtFileNo) : nullptr;
+        const bool present = Readable(base, sizeof(ItemsTxt)) &&
+            !memcmp(base->szCode, RoguelikeProgression::forgeTokens[effect], 3) &&
+            Readable(item->pItemData, sizeof(ItemData));
+        const int mode = present ? static_cast<int>(item->dwMode) : -1;
+        const int location = present && mode == ITEM_MODE_INV_STASH_CUBE_STORE ?
+            static_cast<int>(item->pItemData->ItemLocation) : -1;
+        if (present && mode == watch.mode && location == watch.location) continue;
+        char detail[128];
+        snprintf(detail, sizeof(detail), "effect=%u token=%lu mode=%d storage=%d owned=%d",
+            effect, watch.id, mode, location,
+            present && item->pItemData->pOwnerInventory == player->pInventory);
+        AbyssTrace(present ? "altar.token" : "altar.token_missing", player, detail);
+        if (!present) watch = {};
+        else watch = {watch.id, mode, location};
+    }
+}
 json DropForgeToken(void* game, UnitAny* player, unsigned effect,
     int itemLevel, DWORD entropy) {
     if (effect >= RoguelikeProgression::forgeEffectCount)
@@ -4561,6 +4612,8 @@ json DropForgeToken(void* game, UnitAny* player, unsigned effect,
         failure["cleanup_uncertain"] = !item || !RemoveRolledItem(game, player, item);
         return failure;
     }
+    altarTokens[effect] = {id};
+    TraceAltarTokens(game, player);
     dropped["effect"] = effect;
     dropped["code"] = std::string(code, 3);
     return dropped;
@@ -4616,8 +4669,17 @@ json DropRunReward(void* game, UnitAny* player, int itemLevel, int playerLevel,
     std::string corruptionError;
     if (socketed && !setNativeItemStat)
         return Failure("native socket stat setter unavailable");
+    bool ethereal = false;
+    if (!starter && quality == 2 && baseKind == RoguelikeLoot::BaseKind::Equipment) {
+        const auto* base = D2COMMON_GetItemText(reward.baseId);
+        if (!Readable(base, sizeof(ItemsTxt))) return Failure("reward base unreadable");
+        std::minstd_rand ethRandom(reward.seed ^ 0xa62479bdu);
+        ethereal = RoguelikeLoot::EtherealBase(*base, socketed ?
+            RoguelikeLoot::BaseSource::Sockets : RoguelikeLoot::BaseSource::Equipment,
+            std::uniform_int_distribution<unsigned>(0, 99)(ethRandom));
+    }
     const GroundItemResult generated = CreateGroundItem(
-        game, player, reward, dropper, socketed, reward.seed, false);
+        game, player, reward, dropper, socketed, reward.seed, false, 0, ethereal);
     if (generated.error) {
         json failure = Failure(generated.error);
         if (generated.item)
@@ -6924,6 +6986,7 @@ bool ReconcileForgeAward(void* game, UnitAny* player, ZoneSlot& zone,
         return false;
     }
     zone.forgeTokenId = token["item_id"].get<DWORD>();
+    AbyssTrace("altar.reissued", player, "token=" + std::to_string(zone.forgeTokenId));
     error.clear();
     return true;
 }
@@ -7218,6 +7281,7 @@ bool RefreshDepthMagic(void* game, UnitAny* player, std::string& error) {
         error = "prior depth modifier zone was not retired";
         return false;
     }
+    TraceAltarTokens(game, player);
     DepthCoefficients coefficients{};
     if (!OwnedDepthCoefficients(player, coefficients, error)) {
         AbyssTrace("altar.read_failed", player, error);
@@ -10628,6 +10692,9 @@ json CreateForgeEvent(void* game, UnitAny* player, int level,
         }
         zoneSlots[level].forgeObjectIds[index] =
             object["object_id"].get<DWORD>();
+        AbyssTrace("altar.lectern", player, "object=" +
+            std::to_string(zoneSlots[level].forgeObjectIds[index]) +
+            " effect=" + std::to_string(effect));
     }
     return event;
 }
@@ -12245,14 +12312,17 @@ int __fastcall ClickHook(void* game, UnitAny* player, BYTE* packet, int size) {
             std::string failureReason;
             if (!hookPairReady.load(std::memory_order_acquire) || !player) {
                 failureReason = "Forge click interceptor is unavailable";
+                AbyssTrace("altar.unavailable", player, "object=" + std::to_string(objectId));
                 ResolveForgeInteractionReceipts(objectId, 3, failureReason);
                 return 3;
             }
+            AbyssTrace("altar.click", player, "object=" + std::to_string(objectId));
             const int result = CompleteForgeChoice(game, player, activeLevel,
                 objectId, failureReason);
             ResolveForgeInteractionReceipts(objectId, result, failureReason);
             return result;
         }
+        AbyssTrace("altar.unmatched", player, "object=" + std::to_string(objectId));
     }
     if (!hookPairReady.load(std::memory_order_acquire))
         return originalClick(game, player, packet, size);
@@ -17853,6 +17923,7 @@ void RestoreRoguelikeZones(bool saveSnapshot) {
     armedReroll = {};
     runEpoch.clear();
     runCharacterName.clear();
+    altarTokens = {};
     runActiveSerial = 0;
     runDropError.clear();
     runDropFailureCount = 0;

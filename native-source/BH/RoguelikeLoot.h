@@ -32,6 +32,19 @@ constexpr const char* ManaPotionCode(int depth) noexcept {
         depth <= 30 ? "mp3 " : depth <= 40 ? "mp4 " : "mp5 ";
 }
 constexpr std::uint32_t kDropFlagNeverEthereal = 0x02;
+constexpr std::uint32_t kDropFlagAlwaysEthereal = 0x04;
+constexpr bool LarzukBase(int depth, bool normal, bool exceptional, bool elite,
+    unsigned sockets) noexcept {
+    return sockets >= 2 && ((normal && depth < 50) ||
+        (exceptional && depth >= 25 && depth < 75) || (elite && depth >= 50));
+}
+enum class BaseSource { Equipment, Sockets, Larzuk };
+template<class Base>
+constexpr bool EtherealBase(const Base& base, BaseSource source, unsigned percentile) noexcept {
+    return !base.bnodurability && base.bdurability && !base.bstackable &&
+        percentile < (source == BaseSource::Sockets ? 20u :
+            source == BaseSource::Larzuk ? 15u : 5u);
+}
 constexpr std::uint32_t kDropFlagNoSockets = 0x08;
 constexpr std::uint32_t kDropFlagAlwaysSockets = 0x10;
 constexpr bool KeepCombatDrop(bool designatedBoss, std::uint32_t roll) noexcept {
