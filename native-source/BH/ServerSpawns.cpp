@@ -9609,6 +9609,8 @@ bool RetireSelectedTownEntry(void* game, UnitAny* player, DWORD id,
 void ForgetRunOwnedObjects() {
     runOwnedObjects.fill(RunOwnedObject{});
     runOwnedObjectCount = 0;
+    // Exit destroys the rooms even when table restoration must wait for re-entry.
+    for (auto& zone : zoneSlots) zone.summitRoomLeaseCount = 0;
 }
 bool RunOwnedObjectMatches(void* game, const RunOwnedObject& owned,
     UnitAny* object) {
@@ -9631,10 +9633,13 @@ bool RunOwnedObjectMatches(void* game, const RunOwnedObject& owned,
         return false;
     return owned.level->dwLevelNo == owned.area;
 }
+bool RunCleanupReady(void* game, UnitAny* player) {
+    return game && player && Readable(player, sizeof(UnitAny)) &&
+        player->pPath && Readable(player->pPath, sizeof(Path));
+}
 json RemoveRunOwnedObjects(void* game, UnitAny* player,
     int source = 0, bool commit = true, UnitAny* keepPortal = nullptr) {
-    if (!game || !player || !Readable(player, sizeof(UnitAny)) ||
-        !player->pPath || !Readable(player->pPath, sizeof(Path)))
+    if (!RunCleanupReady(game, player))
         return Failure("run portal cleanup context unavailable");
     unsigned attempted = 0, removed = 0, alreadyAbsent = 0, failed = 0;
     std::array<DWORD, kRunOwnedObjectCapacity> clearedIds{};
@@ -13996,9 +14001,9 @@ json StartTownRun(void* game, UnitAny* player, bool automatic = false) {
     const json state = ObservationTelemetry::Capture(game, player, observe);
     if (!state.value("ok", false) || !state.value("coherent", false) ||
         !state.contains("session_epoch") || !state["session_epoch"].is_string() ||
-        !ObservationTelemetry::MatchesContext(state["session_epoch"].get<std::string>(), game, player)) {
-        // The client can enter town before the server has published its
-        // first coherent epoch. No entrance or saved route has been touched.
+        !ObservationTelemetry::MatchesContext(state["session_epoch"].get<std::string>(), game, player) ||
+        !RunCleanupReady(game, player)) {
+        // Wait for both the server epoch and player path before touching portals.
         if (automatic) autoEntrance.store(AutoEntrance::Waiting, std::memory_order_release);
         return fail("epoch", "game epoch unavailable for run entrance");
     }
@@ -14009,8 +14014,11 @@ json StartTownRun(void* game, UnitAny* player, bool automatic = false) {
         runUsedAreas.fill(false);
     }
     const json portalCleanup = RemoveRunOwnedObjects(game, player);
-    if (!portalCleanup.value("ok", false))
-        return fail("cleanup", "previous run portal cleanup uncertain: " + portalCleanup.dump());
+    if (!portalCleanup.value("ok", false)) {
+        const auto reason = portalCleanup.dump();
+        AbyssTrace("entrance.cleanup", player, reason);
+        return fail("cleanup", "previous run portal cleanup uncertain: " + reason);
+    }
     if (!ResetZoneRows(error, game, epoch))
         return fail("restore", "prior run zone restoration failed: " + error);
     error.clear();
