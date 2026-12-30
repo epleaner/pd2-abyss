@@ -26,6 +26,7 @@ void BeginBaneVisit(int source, int level, const BaneSelection* saved = nullptr,
     if (saved && saved->firstDepth) {
         // History is append-only. A moved save can lack the original history;
         // never substitute another memory for an already paid or missing one.
+        if (saved->generation != baneGeneration) return;
         slot.banes = *saved;
         for (unsigned i = 0; i < slot.banes.count; ++i) {
             auto& index = slot.banes.indices[i];
@@ -40,6 +41,7 @@ void BeginBaneVisit(int source, int level, const BaneSelection* saved = nullptr,
 void SaveBaneVisit(json& snapshot, const BaneSelection& visit) {
     if (!visit.firstDepth) return;
     snapshot["bane_first_depth"] = visit.firstDepth;
+    if (!baneGeneration.empty()) snapshot["bane_generation"] = baneGeneration;
     auto& ids = snapshot["bane_visits"] = json::array();
     for (unsigned i = 0; i < visit.count; ++i)
         if (visit.indices[i] != SIZE_MAX) ids.push_back(visit.indices[i]);
@@ -50,6 +52,11 @@ bool ReadBaneVisit(const json& snapshot, int depth, BaneSelection& visit) {
     if (first == snapshot.end() || !first->is_number_integer() || *first < 1 || *first > depth ||
         ids == snapshot.end() || !ids->is_array() || ids->size() > visit.indices.size()) return false;
     visit.firstDepth = first->get<int>();
+    if (snapshot.contains("bane_generation")) {
+        const auto& generation = snapshot.at("bane_generation");
+        if (!generation.is_string() || generation.get_ref<const std::string&>().size() != 32) return false;
+        visit.generation = generation.get<std::string>();
+    }
     for (const auto& value : *ids) {
         if (!value.is_number_unsigned() || value >= SIZE_MAX) return false;
         const auto index = value.get<size_t>();

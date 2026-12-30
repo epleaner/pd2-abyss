@@ -9,6 +9,16 @@
 namespace RoguelikeSummitGeometry { struct EventPreset; }
 
 namespace RoguelikeProgression {
+// Rolls are in basis points. Shared endpoints belong to the earlier band.
+constexpr unsigned ManaShrines(int depth, unsigned roll) {
+    if (depth < 2 || depth > 20) return 0;
+    if (depth <= 5) return 1 + (roll < 5000);
+    if (depth <= 10) return 1;
+    return roll < unsigned(21 - depth) * 10000 / 11;
+}
+constexpr unsigned WellChance(int depth) {
+    return depth < 2 || depth > 20 ? 0 : 10000 - (depth - 2) * 9500 / 18;
+}
 constexpr bool WaypointDepth(int depth) { return depth > 0 && depth % 25 == 0; }
 constexpr bool SavedWaypointDepth(int depth) {
     // Earlier campaigns awarded checkpoints every ten, then twenty depths.

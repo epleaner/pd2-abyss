@@ -228,10 +228,12 @@ using RoguelikeBanes::BaneGear;
 using RoguelikeBanes::BaneMemory;
 using RoguelikeBanes::BaneSelection;
 std::vector<BaneMemory> banePool;
+std::string baneGeneration;
 void LoadBaneHistory(CharacterState::DeathMode mode);
 struct RunResumeState {
     BaneSelection banes;
     int blessings = 0;
+    int resistanceBonus = 0;
     bool blessingClaimed = false;
     json previousRoom;
     bool blessingReturn = false;
@@ -422,6 +424,7 @@ std::atomic<int> runStage{0};
 int waypointDepth = 0;
 json waypointZone;
 std::atomic<unsigned> reviveCharges{0};
+int resistanceBonus = 0;
 // Only the active encounter can grant a blessing. Arena IDs are recycled.
 std::atomic<bool> blessingClaimed{false};
 bool CanClaimBlessing() {
@@ -437,6 +440,7 @@ bool Readable(const void* address, size_t size);
 #include "RoguelikeBaneVisits.inc"
 bool HasDeathCheckpoint() { return waypointDepth || blessingReady.load(); }
 void ResetBlessings() {
+    resistanceBonus = 0;
     blessingClaimed.store(false);
     blessingReady.store(false);
     reviveCharges.store(0);
@@ -508,7 +512,7 @@ int runDamageOriginal = 0, runDamageApplied = 0;
 unsigned runDamageComponent = 0;
 WORD runDamageNativeLevel = 0;
 bool runDamageMissile = false;
-std::array<std::array<DWORD, 6>, 255> runShrineIds{};
+std::array<std::array<DWORD, 8>, 255> runShrineIds{};
 std::array<DWORD, 255> runStashIds{};
 constexpr DWORD kSanctuaryTyrael = 367; // S14 tyrael2, stationary, stock Talk/Cancel.
 std::array<std::atomic<DWORD>, 255> sanctuaryTyraelIds{};
@@ -5419,6 +5423,11 @@ json InspectLevels(void* game, UnitAny* player, const Pending& request) {
             {"root_level", runRootLevel},
             {"waypoint_depth", waypointDepth},
             {"tyrael_blessings", reviveCharges.load()},
+            {"resistance_bonus", resistanceBonus},
+            {"base_resists", {D2COMMON_GetBaseStatSigned(player, STAT_FIRERESIST, 0),
+                D2COMMON_GetBaseStatSigned(player, STAT_LIGHTNINGRESIST, 0),
+                D2COMMON_GetBaseStatSigned(player, STAT_COLDRESIST, 0),
+                D2COMMON_GetBaseStatSigned(player, STAT_POISONRESIST, 0)}},
             {"blessing_claimed", blessingClaimed.load()},
             {"blessing_ready", blessingReady.load()},
             {"waypoint_boss", source < 255 && zoneSlots[source].waypointBoss},
@@ -7012,7 +7021,12 @@ bool RefreshDepthMagic(void* game, UnitAny* player, std::string& error) {
         depthSnapshot.store({}, std::memory_order_release);
         return false;
     }
-    const auto target = RoguelikeDepthMagic::ScaleBonuses(coefficients, depth);
+    auto target = RoguelikeDepthMagic::ScaleBonuses(coefficients, depth);
+    // The zone stat list is mirrored to the character sheet. A raw server
+    // base-stat write neither reaches that sheet nor survives a reload.
+    for (size_t i = 0; i < RoguelikeDepthMagic::kEffects.size(); ++i)
+        if (RoguelikeDepthMagic::kEffects[i].statId == STAT_FIRERESIST)
+            target[i] += resistanceBonus;
     if (!ApplyDepthState(game, player, area, target, error)) {
         AbyssTrace("altar.apply_failed", player, error);
         depthSnapshot.store({}, std::memory_order_release);
@@ -9044,6 +9058,78 @@ json CreateSanctuaryObject(void* game, Room1* room, int objectClass,
         {"object_id", object->dwUnitId}, {"class_id", objectClass},
         {"x", x}, {"y", y}, {"shrine_type", object->pObjectData->Type}};
 }
+// A 3x3 object also blocks the player's approach ring. Never wall off a
+// corner landing or cut a narrow room in two, even with three supplies.
+bool PlanSupplyTile(Level* area, RunTile entry, RunLayout& layout) {
+    ChoiceFloor floor;
+    if (!BuildChoiceFloor(area, entry, floor)) return false;
+    std::vector<BYTE> visited(floor.owners.size());
+    std::vector<size_t> cells, after;
+    WalkChoiceFloor(floor, entry, nullptr, visited, cells);
+    std::vector<BYTE> check(visited.size());
+    after.reserve(cells.size());
+    for (size_t cell : cells) {
+        const auto tile = floor.Tile(cell);
+        const auto tooClose = [&](RunTile other) { return RunTileDistance(tile, other) < 6; };
+        if (tooClose(entry) || std::any_of(layout.portals.begin(), layout.portals.end(), tooClose) ||
+            std::any_of(layout.actors.begin(), layout.actors.begin() + layout.actorCount, tooClose)) continue;
+        const auto& target = floor.rooms[floor.owners[cell] - 1];
+        if (!RunTileFree(target.room, target.map, tile.x, tile.y)) continue;
+        std::fill(check.begin(), check.end(), 0);
+        unsigned count = 0;
+        for (int y = tile.y - 2; y <= tile.y + 2; ++y)
+            for (int x = tile.x - 2; x <= tile.x + 2; ++x)
+                if (floor.Contains(x, y) && visited[floor.Index(x, y)]) {
+                    check[floor.Index(x, y)] = 1;
+                    ++count;
+                }
+        after.clear();
+        WalkChoiceFloor(floor, entry, nullptr, check, after);
+        if (after.size() + count == cells.size()) {
+            layout.actors[layout.actorCount] = tile;
+            layout.actorRooms[layout.actorCount++] = target.room;
+            return true;
+        }
+    }
+    return false;
+}
+void PlaceEarlySupplies(void* game, UnitAny* player, int level, json& event,
+    const RunLayout* reserved = nullptr) {
+    const auto& zone = zoneSlots[level];
+    const int depth = zone.absoluteDepth;
+    if (depth < 2 || depth > 20) return;
+    // Keep the same supplies on a saved room replay, independent of kill RNG.
+    std::seed_seq seed(runCharacterName.begin(), runCharacterName.end());
+    std::minstd_rand random(seed);
+    random.discard(2 * depth + level);
+    std::uniform_int_distribution<unsigned> roll(0, 9999);
+    unsigned mana = RoguelikeProgression::ManaShrines(depth, roll(random));
+    const bool sanctuary = zone.kind == Pending::ZoneKind::Shrine;
+    if (sanctuary && mana && (zone.otherShrine == 13 || zone.secondOtherShrine == 13)) --mana;
+    const bool well = !sanctuary && roll(random) < RoguelikeProgression::WellChance(depth);
+    if (!mana && !well) return;
+    Room1* room = D2COMMON_GetRoomFromUnit(player);
+    if (!room || !room->pRoom2 || !room->pRoom2->pLevel) return;
+    const RunTile entry{player->pPath->xPos, player->pPath->yPos};
+    RunLayout layout{};
+    if (reserved) layout.portals = reserved->portals;
+    auto& supplies = event["early_supplies"] = json::array();
+    for (unsigned i = 0; i < mana + well; ++i) {
+        if (!PlanSupplyTile(room->pRoom2->pLevel, entry, layout)) {
+            AbyssTrace("supplies.no_tile", player);
+            break;
+        }
+        // Shrines.txt 13 is Mana Recharge, not the disabled Mana Boost.
+        json object = CreateSanctuaryObject(game, layout.actorRooms[i],
+            i < mana ? 2 : kSanctuaryWellClass, i < mana ? 13 : 0, layout.actors[i]);
+        if (!object.value("ok", false)) {
+            AbyssTrace("supplies.failed", player, object.value("error", std::string()));
+            break;
+        }
+        runShrineIds[level][(sanctuary ? 6 : 0) + i] = object["object_id"].get<DWORD>();
+        supplies.push_back(std::move(object));
+    }
+}
 json CreateZoneChest(void* game, UnitAny* player, const RunTile& tile,
     Room1* plannedRoom = nullptr) {
     HMODULE server = GetModuleHandleA("D2Game.dll");
@@ -9309,7 +9395,8 @@ json CreateTrigger(void* game, UnitAny* player, const Pending& request,
     if (request.resumeRun && request.resumeSnapshot) {
         RoguelikePortalLabels::Request resumeLabel;
         resumeLabel.kind = RoguelikePortalLabels::Kind::Resume;
-        resumeLabel.haunted = request.resumeSnapshot->banes.count;
+        const auto& visit = request.resumeSnapshot->banes;
+        resumeLabel.haunted = visit.generation == baneGeneration ? visit.count : 0;
         if (!RoguelikePortalLabels::Format(resumeLabel, name.text, 2048))
             return reject("entrance.trigger.resume_label", "resume label could not be rendered");
     } else if (!FormatChoiceName(name.text, monsterName, roll,
@@ -10556,6 +10643,7 @@ json CompleteNonCombatZone(void* game, UnitAny* player, int level,
     if (zone.kind == Pending::ZoneKind::Merchant)
         marketSaleLimit.store(MarketSaleLimit(zone.depth), std::memory_order_release);
     event["choices_open"] = OfferNonCombatExits(game, level, zone, layout);
+    PlaceEarlySupplies(game, player, level, event, &layout);
     return event;
 }
 bool InitializeZoneLoot(void* game, UnitAny* player, int level,
@@ -11039,6 +11127,7 @@ json CompleteArenaEncounter(void* game, UnitAny* player, int level) {
             StartUberArena(game, player, level, zone);
             json result = {{"ok", true}, {"status", "stock_uber_arena"}};
             PlaceBanes(game, player, level, result);
+            PlaceEarlySupplies(game, player, level, result);
             runEncounters[level] = 2;
             return result;
         }
@@ -11050,6 +11139,7 @@ json CompleteArenaEncounter(void* game, UnitAny* player, int level) {
             return DegradeEncounter(level, std::move(boss));
         }
         PlaceBanes(game, player, level, boss);
+        PlaceEarlySupplies(game, player, level, boss);
         runEncounters[level] = 2;
         return boss;
     }
@@ -11095,6 +11185,7 @@ json CompleteArenaEncounter(void* game, UnitAny* player, int level) {
     if (!InitializeZoneLoot(game, player, level, zone, knownPopulation, extra))
         return DegradeEncounter(level, Failure("final monster population unavailable for loot"));
     PlaceBanes(game, player, level, result);
+    PlaceEarlySupplies(game, player, level, result);
     runEncounters[level] = result.value("status", "") == "natural_population" ? 1 : 2;
     // Only arm after certifying a populated pack. A disappearing monster can
     // lose its room before the post-kill listener can identify its arena.
@@ -11611,6 +11702,40 @@ bool CanArmPortalReroll(int clearedDepth) {
     // No scroll, Edict or Uber ticket can replace the mandatory fight.
     return clearedDepth == INT_MAX || !WaypointMilestone(clearedDepth + 1);
 }
+// S14 saves unspent skill points in 8 bits, attributes in 10 (9 on
+// the wire), and life in 21 fixed-point bits. Resists live in the route.
+struct EliteReward {
+    const char* code;
+    int stat, amount, maximum;
+};
+constexpr EliteReward eliteRewards[] = {
+    {"ysk ", 5, 1, 255}, {"yhp ", STAT_MAXHP, 20 << 8, (1 << 21) - 1},
+    {"yat ", 4, 5, 511}, {"yrs ", -1, 5, INT_MAX / 2}
+};
+const EliteReward* FindEliteReward(const char* code) {
+    if (code[3] != ' ' && code[3] != '\0') return nullptr;
+    for (const auto& entry : eliteRewards)
+        if (!memcmp(code, entry.code, 3)) return &entry;
+    return nullptr;
+}
+int UseEliteReward(void* game, UnitAny* player, UnitAny* item, const EliteReward& reward) {
+    if (!setNativeItemStat || player != runPlayer || game != runGame.load()) return 3;
+    const int before = reward.stat < 0 ? resistanceBonus :
+        D2COMMON_GetBaseStatSigned(player, reward.stat, 0);
+    if (before < 0 || before > reward.maximum - reward.amount) return 3;
+    if (reward.stat < 0) {
+        std::string error;
+        resistanceBonus += reward.amount;
+        if (RefreshDepthMagic(game, player, error) && depthMagic.area == runStage.load() &&
+            ConsumeRunItem(game, player, item, reward.code)) return 0;
+        resistanceBonus = before;
+        RefreshDepthMagic(game, player, error);
+        return 3;
+    }
+    if (!ConsumeRunItem(game, player, item, reward.code)) return 3;
+    setNativeItemStat(player, reward.stat, before + reward.amount, 0);
+    return 0;
+}
 int RunItemUseHook(void* game, UnitAny* player, BYTE* packet, int size,
     bool beltPacket) {
     Chat original = beltPacket ? originalUseBeltItem : originalUseItem;
@@ -11637,7 +11762,8 @@ int RunItemUseHook(void* game, UnitAny* player, BYTE* packet, int size,
     const bool reroll = rerollEffect != RoguelikeLoot::RerollEffect::None;
     const RoguelikeAura::Config* aura = RoguelikeAura::FindByCode(text->szCode);
     const auto* ticket = RoguelikeUber::TicketForCode(text->szCode);
-    if (!reroll && !aura && !ticket) return original(game, player, packet, size);
+    const auto* reward = FindEliteReward(text->szCode);
+    if (!reroll && !aura && !ticket && !reward) return original(game, player, packet, size);
     if (reroll || ticket) armedReroll = {};
     if (!OwnedUseItem(game, player, itemId,
             aura ? aura->itemCode : text->szCode, aura != nullptr)) {
@@ -11650,6 +11776,7 @@ int RunItemUseHook(void* game, UnitAny* player, BYTE* packet, int size,
     if (!RunItemPacketLocation(packet, player, item, beltPacket)) {
         runItemUseStatus = 8; return 3;
     }
+    if (reward) return UseEliteReward(game, player, item, *reward);
     if (aura) {
         const int result = UseAuraItem(game, player, item, aura);
         runItemUseStatus = result == 0 ? 11 : 12;
@@ -13379,6 +13506,11 @@ bool ParseRunSnapshot(const json& snapshot, UnitAny* player,
          CharacterState::GetDeathMode(player) != CharacterState::DeathMode::Softcore)) {
         error = "invalid Tyrael route"; return false;
     }
+    if (snapshot.contains("resistance_bonus") &&
+        (!SnapshotInteger(snapshot, "resistance_bonus", 0, INT_MAX / 2, resume.resistanceBonus) ||
+         resume.resistanceBonus % 5)) {
+        error = "invalid resistance bonus"; return false;
+    }
     if (snapshot.contains("blessings") &&
         !SnapshotInteger(snapshot, "blessings", 0, 3, resume.blessings)) {
         error = "invalid Tyrael blessing count"; return false;
@@ -13498,6 +13630,7 @@ bool SaveBlessingDeath(json& room, unsigned count, std::string& error) {
 bool SaveWaypointDeath(std::string& error) {
     if (blessingReady.load()) {
         previousRoom["set_pieces"] = SavedSetPieces();
+        previousRoom["resistance_bonus"] = resistanceBonus;
         if (!SaveBlessingDeath(previousRoom, reviveCharges.load(), error)) return false;
         reviveCharges.fetch_sub(1);
         return true;
@@ -13512,7 +13645,7 @@ bool SaveWaypointDeath(std::string& error) {
         {"character_class", runCharacterClass}, {"active_level", level}, {"root_cleared", true},
         {"starter_settled", true}, {"set_pieces", SavedSetPieces()}, {"edges", json::array({edge})},
         {"waypoint", waypointZone}, {"waypoint_pending", true}, {"waypoint_corpse", true},
-        {"blessings", reviveCharges.load()}};
+        {"blessings", reviveCharges.load()}, {"resistance_bonus", resistanceBonus}};
     liveCheckpointBytes.clear();
     return WriteRunSnapshot(path, snapshot, false, error);
 }
@@ -13634,6 +13767,7 @@ bool SaveRunSnapshot(void* game, UnitAny* player, std::string& error, bool liveS
         snapshot["waypoint_corpse"] = ServerSpawns::HasWaypointCorpse(player);
     snapshot["edges"].push_back(std::move(edge));
     snapshot["character_class"] = runCharacterClass;
+    snapshot["resistance_bonus"] = resistanceBonus;
     // Read the current jobs, not the original roll: paid rerolls can change
     // the target or retire siblings. Never persist game-local object IDs.
     std::array<std::shared_ptr<Pending>, 3> live{};
@@ -13855,6 +13989,7 @@ json StartTownRun(void* game, UnitAny* player, bool automatic = false) {
         else if (recovered && !saved->previousRoom.is_null() && !saved->waypointCorpse) {
             // A crash can leave a native corpse but no death-screen snapshot.
             auto& room = saved->previousRoom;
+            room["resistance_bonus"] = saved->resistanceBonus;
             room["set_pieces"] = json::array();
             for (unsigned i = 0; i < saved->setPieces.size(); ++i)
                 if (saved->setPieces[i]) room["set_pieces"].push_back(i);
@@ -13957,6 +14092,7 @@ json BeginRunResume(void* game, UnitAny* player, const Pending& entry,
     runSetPieces = runResume.setPieces;
     waypointDepth = runResume.waypointDepth;
     reviveCharges.store(runResume.blessings);
+    resistanceBonus = runResume.resistanceBonus;
     blessingClaimed.store(runResume.blessingClaimed);
     previousRoom = std::move(runResume.previousRoom);
     blessingReady.store(!previousRoom.is_null());
@@ -16426,6 +16562,15 @@ void ReportRemainingMonsters(void* game, int level) {
         (std::uint64_t(remaining) + 1), std::memory_order_release);
 }
 
+void RollEliteReward(void* game, UnitAny* monster) {
+    std::minstd_rand random(GetTickCount() ^ (monster->dwUnitId * 2654435761u) ^ 0x71eb538du);
+    // Four winning outcomes out of eighty: one shared 5% roll.
+    const unsigned roll = std::uniform_int_distribution<unsigned>(0, 79)(random);
+    if (roll >= std::size(eliteRewards)) return;
+    const json drop = DropRerollConsumable(game, runPlayer, MarketCharacterLevel(),
+        static_cast<DWORD>(random()), eliteRewards[roll].code);
+    if (!drop.value("ok", false)) ReportRunDropFailure(game, runPlayer, drop);
+}
 void RollBossTalisman(void* game, UnitAny* player, const UnitAny* boss, int absoluteDepth) {
     const DWORD seed = GetTickCount() ^ (boss->dwUnitId * 2654435761u);
     std::minstd_rand random(seed ? seed : 1);
@@ -16457,6 +16602,7 @@ bool RecordBossDefeat(void* game, UnitAny* defender, int level) {
         ActivateWaypoint(level);
     if (previous != defeats.defeated && !sourceZone.replayCombat && runEncounters[level] == 2) {
         sourceZone.killedHostile = true; // Includes recovered native death sweeps.
+        RollEliteReward(game, defender);
         DropRespecReward(game, runPlayer, defender, sourceZone);
         if (!runError.empty()) return false;
         RollUberSource(game, runPlayer, defender, sourceZone,
@@ -16625,6 +16771,10 @@ void OnNaturalKill(void* game, UnitAny* defender) {
         return;
     }
     auto& combat = zoneSlots[level];
+    if (!runBossDefeats[level].Contains(defender->dwUnitId) &&
+        (defender->pMonsterData->fChamp || defender->pMonsterData->fBoss ||
+         DesignatedBossDrop(level, defender)))
+        RollEliteReward(game, defender);
     if (combat.kind == Pending::ZoneKind::Monster && DesignatedBossDrop(level, defender)) {
         DropRespecReward(game, runPlayer, defender, combat);
         if (!runError.empty()) return;
@@ -18971,7 +19121,7 @@ json UseRunItem(const json& args, const char code[4], bool allowBelt,
                  (text->szCode[3] == ' ' || text->szCode[3] == '\0')) :
                 (allowBelt ?
                     RoguelikeAura::FindByCode(text->szCode) != nullptr :
-                    RoguelikeUber::TicketForCode(text->szCode) ||
+                    FindEliteReward(text->szCode) || RoguelikeUber::TicketForCode(text->szCode) ||
                     RoguelikeLoot::RerollEffectForCode(text->szCode) !=
                         RoguelikeLoot::RerollEffect::None));
     if (!codeMatches) return Failure(std::string("item is not a ") + label);
@@ -18998,7 +19148,7 @@ json UseRunItem(const json& args, const char code[4], bool allowBelt,
     return receipt;
 }
 json UseRoguelikeScroll(const json& args) {
-    return UseRunItem(args, nullptr, false, "scroll", "Portal Reroll consumable");
+    return UseRunItem(args, nullptr, false, "scroll", "run consumable");
 }
 json UseRoguelikeAura(const json& args) {
     return UseRunItem(args, nullptr, true, "aura", "Aura Elixir");

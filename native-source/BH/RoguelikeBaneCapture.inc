@@ -89,6 +89,7 @@ void LoadBaneHistory(CharacterState::DeathMode mode) {
     std::lock_guard<std::mutex> guard(baneCaptureMutex);
     banePool.clear();
     baneHistoryPath.clear();
+    baneGeneration.clear();
     if (!SetBanePath(mode)) {
         WriteAbyssDetail("bane.history_unavailable");
         return;
@@ -118,6 +119,10 @@ void LoadBaneHistory(CharacterState::DeathMode mode) {
         }
         const auto length = static_cast<size_t>(file.gcount() - (file.eof() ? 0 : 1));
         if (!length) continue;
+        if (length == 39 && !memcmp(line, "#reset:", 7) && banePool.empty()) {
+            baneGeneration.assign(line + 7, 32);
+            continue;
+        }
         BaneMemory memory;
         if (ReadBaneRecord(line, length, memory))
             banePool.push_back(std::move(memory));

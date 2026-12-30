@@ -13,13 +13,14 @@ struct Reward {
     unsigned percent = 0;
 
     constexpr unsigned ChanceBP(int absoluteDepth) const noexcept {
+        if (percent == 100) return RoguelikeLoot::kBasisPoints;
         if (absoluteDepth < 60) return 0;
         return RoguelikeLoot::DepthReward(percent * 100, absoluteDepth, percent * 200);
     }
 };
 inline constexpr Reward Urns{"pk1 ", 35}, Fallen{"pk2 ", 35}, Smith{"pk3 ", 35};
-inline constexpr Reward MapBoss{"dcbl", 25}, ActBoss{"dcso", 20}, Triple{"dcho", 10};
-inline constexpr Reward Twin{"lucb", 8}, Squad{"lucc", 25}, Multiple{"lucd", 20};
+inline constexpr Reward MapBoss{"dcbl", 25}, ActBoss{"dcso", 20}, Triple{"dcho", 100};
+inline constexpr Reward Twin{"lucb", 8}, Squad{"lucc", 100}, Multiple{"lucd", 100};
 inline constexpr Reward Malus{"rtmv", 25}, Chest{"rtmo", 5}, Forge{"cm2f", 10};
 inline constexpr Reward Madawc{"ubaa", 10}, Talic{"ubab", 10}, Korlic{"ubac", 10};
 
@@ -30,8 +31,7 @@ inline constexpr const char* AncientIngredients[] = {
     Malus.code, Chest.code, Forge.code
 };
 template<class Random>
-const char* AncientBonus(unsigned rollBP, Random& random) {
-    if (rollBP >= 500) return nullptr;
+const char* AncientBonus(Random& random) {
     return AncientIngredients[std::uniform_int_distribution<unsigned>(
         0, std::size(AncientIngredients) - 1)(random)];
 }

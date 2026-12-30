@@ -454,7 +454,7 @@ json ToolsList() {
         {{"request_id", text}, {"expected_epoch", text},
          {"npc_id", integer}, {"merc_name", integer}},
         json::array({"request_id", "expected_epoch", "npc_id", "merc_name"}));
-    add("use_roguelike_scroll", "Submit the stock right-click item-use packet for one owned Edict; observe arm before clicking an offered choice.",
+    add("use_roguelike_scroll", "Right-click an owned Edict, Uber ticket or elite reward. Observe the resulting arm or stat change separately.",
         {{"request_id", text}, {"expected_epoch", text}, {"from_level", integer}, {"item_id", integer}},
         json::array({"request_id", "expected_epoch", "from_level", "item_id"}));
     add("use_roguelike_aura", "Use one owned Paladin Aura Elixir in an active run; observe its native aura level and item debit separately.",

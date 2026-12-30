@@ -27,7 +27,8 @@ void RollUberSource(void* game, UnitAny* player, UnitAny* dropper,
     const unsigned chance = reward.ChanceBP(zone.absoluteDepth);
     if (!chance || !runError.empty()) return;
     static thread_local std::minstd_rand random(GetTickCount() ^ player->dwUnitId ^ 0x7dc46f13u);
-    if (std::uniform_int_distribution<unsigned>(0, RoguelikeLoot::kBasisPoints - 1)(random) >= chance)
+    if (chance < RoguelikeLoot::kBasisPoints &&
+        std::uniform_int_distribution<unsigned>(0, RoguelikeLoot::kBasisPoints - 1)(random) >= chance)
         return;
     const int itemLevel = RoguelikeLoot::RewardItemLevel(
         zone.configuredRow.wMonLvl[0], zone.depth, zone.testOnly);
@@ -42,9 +43,7 @@ void RollUberClearSources(void* game, UnitAny* player, const ZoneSlot& zone) {
     } else if (BossZone(zone.kind) &&
         RoguelikeUber::Classify(zone.selectedClassId) == RoguelikeUber::Encounter::Ancients) {
         static thread_local std::minstd_rand random(GetTickCount() ^ player->dwUnitId ^ 0x349f8d45u);
-        const auto* code = AncientBonus(std::uniform_int_distribution<unsigned>(
-            0, RoguelikeLoot::kBasisPoints - 1)(random), random);
-        if (!code) return;
+        const auto* code = AncientBonus(random);
         const int level = RoguelikeLoot::RewardItemLevel(
             zone.configuredRow.wMonLvl[0], zone.depth, zone.testOnly);
         const auto result = DropRunStack(game, player, nullptr, level, random(), code, 1);

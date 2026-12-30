@@ -311,7 +311,7 @@ inline bool AppendMonsterArea(wchar_t* output, std::size_t capacity,
     const unsigned low = (std::max)(minimum, static_cast<unsigned>(std::floor(band.low * scale)));
     const unsigned high = (std::max)(minimum + 2, static_cast<unsigned>(std::ceil(band.high * scale)));
     const int written = std::swprintf(output + length, capacity - length,
-        L" (~%u-%u enemies)", low + request.extraEnemies, high + request.extraEnemies);
+        L" (%u-%u enemies)", low + request.extraEnemies, high + request.extraEnemies);
     if (written < 0 || static_cast<std::size_t>(written) >= capacity - length)
         return false;
     length += static_cast<std::size_t>(written);

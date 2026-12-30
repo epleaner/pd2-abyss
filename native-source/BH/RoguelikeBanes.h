@@ -43,6 +43,7 @@ struct BaneSelection {
     std::array<std::size_t, 3> indices{};
     unsigned count = 0;
     int firstDepth = 0;
+    std::string generation;
 };
 
 // Only a contiguous sequence of skipped floors can defer a memory. A combat
