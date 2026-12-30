@@ -247,8 +247,8 @@ constexpr int kBossShardMinimum = 2;
 constexpr int kBossShardMaximum = 4;
 constexpr unsigned kSanctuaryMaximumRejuvenations = 10;
 constexpr unsigned kMaximumChestRewardIds = kSanctuaryMaximumRejuvenations;
-// Shard stack, scroll, and Vial can all accompany the first claim.
-static_assert(kMaximumChestRewardIds >= kChestMaximumRewards + kChestMaximumGoldPiles + 3);
+// Shard stack, scroll, Vial and quest reward can accompany the first claim.
+static_assert(kMaximumChestRewardIds >= kChestMaximumRewards + kChestMaximumGoldPiles + 4);
 constexpr bool SanctuaryFullRejuvenation(int playerLevel,
     std::uint32_t roll) noexcept {
     return playerLevel >= 65 ||

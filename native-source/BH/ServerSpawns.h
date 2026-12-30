@@ -27,6 +27,7 @@ namespace ServerSpawns {
         int bMissile, void* damage);
     void ApplyStockMapMonster(void* game, UnitAny* monster, int area);
     bool ReplayingCombat(void* game, int area);
+    bool StockBossCombat(int area);
     int CombatRunDepth(void* game, int area);
     int LateMonsterLevel(void* game, int area, int depth, UnitAny* unit, unsigned id);
     bool PreserveNativeMonsterClass(void* game, int area, int monsterClass);

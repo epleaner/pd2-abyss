@@ -426,6 +426,7 @@ constexpr int CraftStoreTab(Category category) {
     case Category::ClassArmor:
     case Category::ClassOffhand:
     case Category::Circlet: return 2;
+    case Category::Charm:
     case Category::Jewelry: return 3;
     default: return -1;
     }
@@ -468,11 +469,17 @@ constexpr int StoreTab(Merchant merchant, Category category) {
     return -1;
 }
 
+constexpr bool SkillCharmPage(Merchant merchant, int itemLevel) {
+    return merchant == Merchant::Craft && itemLevel >= 50;
+}
+
 constexpr bool MayStockItem(Merchant merchant, Category category,
     int itemClass, int playerClass, int quality, std::uint32_t itemCode) {
     if (StoreTab(merchant, category) < 0 || ForbiddenCode(itemCode) ||
         !AllowsQuality(category, quality))
         return false;
+    if (merchant == Merchant::Craft && category == Category::Charm)
+        return itemCode == ItemTypeCode('c', 'm', '3', ' ') && quality == 4;
     if (merchant == Merchant::ClassSpecialist && IsClassGear(category) &&
         (itemClass < 0 || itemClass != playerClass))
         return false;

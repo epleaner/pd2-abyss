@@ -893,7 +893,7 @@ UnitAny* __fastcall NaturalHook(ConstructorRecord* record) {
         Valid(record->room) && Valid(record->room->pRoom2) &&
         Valid(record->room->pRoom2->pLevel)) {
         const DWORD area = record->room->pRoom2->pLevel->dwLevelNo;
-        if (RoguelikeProgression::UberArena(area) && !gEncounterConstruction &&
+        if (ServerSpawns::StockBossCombat(area) && !gEncounterConstruction &&
             ServerSpawns::CombatRunDepth(record->game, area)) {
             const auto* table = Tables();
             if (table && static_cast<DWORD>(originalClass) < table->dwMonStatsRecs) {
@@ -985,7 +985,7 @@ UnitAny* __fastcall NaturalHook(ConstructorRecord* record) {
     const int level = selected & 0xffff;
     const int depth = ServerSpawns::CombatRunDepth(record->game, cave);
     int nativeLevel = 0;
-    if (RoguelikeProgression::UberArena(cave) ||
+    if (ServerSpawns::StockBossCombat(cave) ||
         !ScaleEncounterMonster(unit, level, depth, nativeLevel)) return unit;
     ServerSpawns::ApplyStockMapMonster(record->game, unit, cave);
     gNaturalCounters[4].fetch_add(1, std::memory_order_relaxed);
@@ -1293,7 +1293,7 @@ void FlushLateMonsters(void* game) {
         if (spawn.summoned)
             unit->dwFlags |= UNITFLAG_NO_TREASURE | UNITFLAG_NO_EXPERIENCE;
         // Keep reward suppression above, but leave PD2's finalized stats intact.
-        if (RoguelikeProgression::UberArena(spawn.area)) continue;
+        if (ServerSpawns::StockBossCombat(spawn.area)) continue;
         int nativeLevel = 0;
         if (ScaleEncounterMonster(unit, level, spawn.depth, nativeLevel))
             ServerSpawns::ApplyStockMapMonster(game, unit, spawn.area);
@@ -1978,6 +1978,14 @@ json Execute(void* game, UnitAny* serverPlayer, const Request& request) {
     const bool arrival = request.encounterLevel && !request.urnPack &&
         gArrival.game == game && gArrival.level == level;
     EncounterConstruction constructing(arrival);
+    const bool stockBoss = request.bossEncounter && combatRunDepth &&
+        ServerSpawns::StockBossCombat(level);
+    const auto prepareCombat = [&](UnitAny* unit, int& nativeLevel) {
+        if (!stockBoss)
+            return ScaleEncounterMonster(unit, request.encounterLevel, combatRunDepth, nativeLevel);
+        nativeLevel = static_cast<int>(gGetter(unit, 12, 0));
+        return nativeLevel > 0 && nativeLevel <= 65535;
+    };
     sgptDataTable* table = Tables();
     if (!table) return Failure("live monster table unavailable");
     // S14 MonUMod: strong has no class exclusion or fPick gate. Use the
@@ -2069,8 +2077,7 @@ json Execute(void* game, UnitAny* serverPlayer, const Request& request) {
                  result["additional_enemies"].size() >= 16 ||
                  !Valid(unit->pPath) || !Valid(unit->pStats) ||
                  !ObservedRoom(serverPlayer, unit->pPath->pRoom1, level) ||
-                 !ScaleEncounterMonster(unit, request.encounterLevel, combatRunDepth,
-                     nativeLevel))) {
+                 !prepareCombat(unit, nativeLevel))) {
                 result["group_observation_error"] = "additional monster combat stat scaling could not be certified";
                 return false;
             }
@@ -2107,11 +2114,13 @@ json Execute(void* game, UnitAny* serverPlayer, const Request& request) {
             if (!Readable(game, 0x1D31) ||
                 *(reinterpret_cast<const BYTE*>(game) + 0x6D) >= 3)
                 return partial("native game difficulty unavailable");
-            unit = gSuperSpawn(game, room, tiles[index].x, tiles[index].y, enemy.superuniqueId);
+            unit = stockBoss ? RoguelikeUber::OnHell(game, gSuperSpawn, game, room,
+                tiles[index].x, tiles[index].y, enemy.superuniqueId) :
+                gSuperSpawn(game, room, tiles[index].x, tiles[index].y, enemy.superuniqueId);
         } else {
             ConstructorRecord record = {game, room, nullptr, enemy.classId, NPC_MODE_STAND, 0,
                 tiles[index].x, tiles[index].y, -1, 0x42};
-            unit = gConstructor(&record);
+            unit = stockBoss ? RoguelikeUber::OnHell(game, gConstructor, &record) : gConstructor(&record);
         }
         if (!Valid(unit)) return partial("native monster spawn did not return a unit");
         // Record the ID before any later validation or stat operation: the unit may already exist.
@@ -2126,9 +2135,7 @@ json Execute(void* game, UnitAny* serverPlayer, const Request& request) {
             return partial("native monster identity, location or initialization mismatched");
         if (request.planned) request.planned->unit = unit;
         int nativeLevel = 0;
-        if (request.encounterLevel &&
-            !ScaleEncounterMonster(unit, request.encounterLevel, combatRunDepth,
-                nativeLevel))
+        if (request.encounterLevel && !prepareCombat(unit, nativeLevel))
             return partial("empty-room encounter combat stats could not be scaled");
         if (request.encounterLevel)
             ServerSpawns::ApplyStockMapMonster(game, unit, level);

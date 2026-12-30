@@ -26,13 +26,14 @@ bool UrnPackMember(int level, const UnitAny* unit) {
     return false;
 }
 
-UrnChampionPack* ClaimClearedUrnPack(int level, const UnitAny* defender) {
+UrnChampionPack* ClaimClearedUrnPack(int level, const UnitAny* defender, bool* firstKill = nullptr) {
     for (auto& pack : urnChampionPacks) {
         auto* member = pack.Find(level, defender);
         if (!member) continue;
         const auto& members = pack.members;
         if (member->slain) return nullptr;
         member->slain = true; // Commit before the drop constructor can re-enter.
+        if (firstKill) *firstKill = true;
         return std::all_of(members.begin(), members.end(),
             [](const UrnChampion& m) { return m.slain; }) ? &pack : nullptr;
     }
@@ -91,7 +92,9 @@ bool SpawnEvilUrnPack(void* game, UnitAny* player, UnitAny* urn, int level, unsi
 }
 
 void AwardUrnChampionInfusion(void* game, UnitAny* player, UnitAny* defender, int level) {
-    auto* pack = ClaimClearedUrnPack(level, defender);
+    bool firstKill = false;
+    auto* pack = ClaimClearedUrnPack(level, defender, &firstKill);
+    if (firstKill) RollQuestReward(game, defender->dwUnitId, 25);
     if (!pack) return;
     using Category = MerchantQuality::Category;
     static constexpr std::array<Category, 7> infusions{{Category::CraftBlood, Category::CraftCaster,

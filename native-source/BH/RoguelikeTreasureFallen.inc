@@ -280,6 +280,7 @@ void AwardTreasureFallen(void* game, UnitAny* player, UnitAny* defender, int lev
     if (zone.fallenKilledMask & bit) return;
     const bool missedHalf = !(zone.fallenHalfMask & bit);
     const bool cleared = RoguelikeUberSources::ClaimLast(zone.fallenKilledMask, slot, zone.fallenCount);
+    RollQuestReward(game, defender->dwUnitId, 2);
     zone.fallenHalfMask |= bit;
     // A one-shot between settlement frames still earns the full chase bounty.
     SpillTreasureFallen(game, player, defender, zone, missedHalf ? 4u : 3u, "death");

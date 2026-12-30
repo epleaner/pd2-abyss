@@ -81,6 +81,7 @@ bool ClaimBaneDeath(void* game, UnitAny* monster, int level) {
         const size_t index = std::exchange(zone.banes.indices[i], SIZE_MAX);
         if (index != SIZE_MAX) {
             HideBane(monster->dwUnitId);
+            RollQuestReward(game, monster->dwUnitId, 15);
             const int itemLevel = level == 20 ? 1 : RoguelikeLoot::RewardItemLevel(
                 zone.configuredRow.wMonLvl[0], zone.depth, zone.testOnly);
             runCheckpointDue.store(true, std::memory_order_release);

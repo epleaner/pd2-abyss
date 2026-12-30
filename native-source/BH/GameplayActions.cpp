@@ -276,8 +276,10 @@ json Cast(const json& args) {
             !Readable(target->pMonsterData, sizeof(MonsterData)) ||
             !Readable(target->pMonsterData->pMonStatsTxt, sizeof(MonStatsTxt)))
             return Error("monster unit not found in the current area");
-        if (target->dwMode == NPC_MODE_DEATH || target->dwMode == NPC_MODE_DEAD)
-            return Error("living monster unit not found in the current area");
+        if (target->dwMode == NPC_MODE_DEATH ||
+            (target->dwMode == NPC_MODE_DEAD &&
+             (D2COMMON_GetUnitState(target, 104) || D2COMMON_GetUnitState(target, 118))))
+            return Error("monster is dying or its corpse is unavailable");
         const MonStatsTxt* txt = target->pMonsterData->pMonStatsTxt;
         if (!txt->dwFlags.bKillable || txt->dwFlags.bNPC || txt->dwFlags.binTown ||
             D2COMMON_GetUnitStat(target, STAT_ALIGNMENT, 0) != 0)
@@ -321,6 +323,8 @@ json Cast(const json& args) {
         known->itemGUID != -1)
         return Error("skill is not an owned player skill (item-granted casts are unsupported)");
     const SkillsTxt* skill = known->pSkillInfo;
+    if (target && target->dwMode == NPC_MODE_DEAD && !skill->dwFlags.bTargetCorpse)
+        return Error("skill cannot target a corpse");
     if (skill->dwFlags.bPassive || skill->dwFlags.bAura)
         return Error("passive and aura skills cannot be coordinate-cast");
     if (IsTown(area) && !skill->dwFlags.bInTown)

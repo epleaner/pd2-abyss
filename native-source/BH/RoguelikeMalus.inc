@@ -87,6 +87,7 @@ void RecordMalusKill(UnitAny* defender, int level) {
         defender->dwTxtFileNo != kSmithClass) return;
     zone.malusGuardDead = true;
     zone.malusGuard = nullptr;
+    RollQuestReward(runGame.load(), defender->dwUnitId, 33);
     DropRespecReward(runGame.load(std::memory_order_acquire), runPlayer, defender, zone);
     if (!runError.empty()) return;
     RollUberSource(runGame.load(std::memory_order_acquire), runPlayer, defender, zone,
