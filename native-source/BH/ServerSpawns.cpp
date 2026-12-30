@@ -12989,7 +12989,7 @@ void AppendAbyssLog(const char* line, DWORD length) {
         GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, nullptr, OPEN_ALWAYS,
         FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
     if (file == INVALID_HANDLE_VALUE) return;
-    constexpr DWORD limit = 256 * 1024;
+    constexpr DWORD limit = 5 * 1024 * 1024;
     BY_HANDLE_FILE_INFORMATION info{};
     DWORD bytes = 0;
     char prefix[6];
