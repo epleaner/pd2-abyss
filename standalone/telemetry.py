@@ -1,4 +1,4 @@
-"""Separate launcher channels: post-game decisions and opt-in live diagnostics."""
+"""Anonymous telemetry: post-game decisions and live diagnostics under one preference."""
 from __future__ import annotations
 
 from contextlib import ExitStack, contextmanager
@@ -153,45 +153,19 @@ def _signal(line, pid):
     return dict(event=event, area=area, depth=depth, detail=detail, value=value)
 
 
-class Diagnostics:
-    """No disk queue. Consent is independent, revocable and bound to this endpoint."""
-    def __init__(self, root):
-        self.root = root
+class Decisions:
+    def __init__(self, root=None, *, lock, game_paths):
+        self.lock = lock
+        self.game_paths = game_paths
         self.generation = 0
+        local = os.getenv('LOCALAPPDATA')
+        self.root = root or (Path(local) / 'AbyssDecisions' if local else None)
+        self.uploading = threading.Lock()
         self.disabled = False
-
-    def _safe(self):
-        return self.root and self.root.is_dir() and not self.root.is_symlink() and not (
-            getattr(self.root.lstat(), 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
-
-    def initialize(self):
-        try:
-            if self.disabled or not self._safe():
-                return False
-            marker = self.root / 'consent'
-            return (_regular(marker) and marker.stat().st_size == len(HOST) and
-                    marker.read_bytes() == HOST.encode('ascii'))
-        except OSError:
-            return False
-
-    def configure(self, enabled):
-        self.generation += 1
-        self.disabled = True
-        if not self.root:
-            raise OSError('Local application data unavailable')
-        self.root.mkdir(mode=0o700, exist_ok=True)
-        if not self._safe():
-            raise OSError('Unsafe diagnostics directory')
-        marker = self.root / 'consent'
-        marker.unlink(missing_ok=True)
-        if enabled:
-            with marker.open('xb') as stream:
-                stream.write(HOST.encode('ascii'))
-            self.disabled = False
 
     def watch(self, process, version, log_path):
         generation = self.generation
-        if not self.initialize() or not re.fullmatch(r'v[0-9]{1,9}(?:\.[0-9]{1,9}){0,2}', version):
+        if not self.enabled() or not re.fullmatch(r'v[0-9]{1,9}(?:\.[0-9]{1,9}){0,2}', version):
             return
         try:
             try:
@@ -205,7 +179,7 @@ class Diagnostics:
 
     def _report(self, process, version, path, offset, generation):
         def allowed():
-            return generation == self.generation and self.initialize()
+            return generation == self.generation and self.enabled()
 
         run = secrets.token_hex(16)
         pending = []
@@ -266,29 +240,23 @@ class Diagnostics:
             except subprocess.TimeoutExpired:
                 pass
 
-
-class Decisions:
-    def __init__(self, root=None, *, lock, game_paths):
-        self.lock = lock
-        self.game_paths = game_paths
-        self.generation = 0
-        local = os.getenv('LOCALAPPDATA')
-        self.root = root or (Path(local) / 'AbyssDecisions' if local else None)
-        self.uploading = threading.Lock()
-        self.disabled = False
-
     def _safe(self):
         return self.root and self.root.is_dir() and not self.root.is_symlink() and not (
             getattr(self.root.lstat(), 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
 
-    def _matches(self, value):
-        marker = self.root / 'consent'
-        return (_regular(marker) and marker.stat().st_size == len(value)
-                and marker.read_bytes() == value)
+    @staticmethod
+    def _matches(root, value):
+        marker = root / 'consent'
+        try:
+            return (_regular(marker) and marker.stat().st_size == len(value)
+                    and marker.read_bytes() == value)
+        except FileNotFoundError:
+            return False
 
     def enabled(self):
         try:
-            return bool(not self.disabled and self._safe() and self._matches(HOST.encode('ascii')))
+            return bool(not self.disabled and self._safe() and
+                        self._matches(self.root, b'combined:' + HOST.encode('ascii')))
         except OSError:
             return False
 
@@ -305,13 +273,14 @@ class Decisions:
             if not self._safe():
                 return False
             with self.lock(self.root):
-                # A pre-existing directory without consent is a legacy opt-out.
-                # A preview opt-in starts with an empty queue on upgrade.
-                if fresh:
-                    with (self.root / 'consent').open('xb') as stream:
-                        stream.write(HOST.encode('ascii'))
-                elif self._matches(b'preview'):
-                    self._configure(True)
+                # v0.8.160 only created this directory when the second switch
+                # was toggled. An empty directory is an explicit opt-out.
+                previous = self._matches(self.root, HOST.encode('ascii'))
+                if fresh or previous or self._matches(self.root, b'preview'):
+                    legacy = self.root.with_name('AbyssDiagnostics')
+                    enabled = not legacy.exists() or (
+                        not legacy.is_symlink() and self._matches(legacy, HOST.encode('ascii')))
+                    self._configure(enabled, keep_queue=previous and enabled)
                 return self.enabled()
         except (OSError, RuntimeError, ValueError):
             return False
@@ -333,16 +302,17 @@ class Decisions:
             self._configure(enabled)
         self.disabled = not enabled
 
-    def _configure(self, enabled):
+    def _configure(self, enabled, *, keep_queue=False):
         marker = self.root / 'consent'
         # Absence is also off. Revoke before cleanup; never re-enable if
         # deleting a previous session failed.
         marker.unlink(missing_ok=True)
-        for path in self.root.iterdir():
-            if NAME.fullmatch(path.name) or _PREVIEW.fullmatch(path.name):
-                path.unlink(missing_ok=True)
+        if not keep_queue:
+            for path in self.root.iterdir():
+                if NAME.fullmatch(path.name) or _PREVIEW.fullmatch(path.name):
+                    path.unlink(missing_ok=True)
         with marker.open('xb') as stream:
-            stream.write(HOST.encode('ascii') if enabled else b'off')
+            stream.write(b'combined:' + HOST.encode('ascii') if enabled else b'off')
 
     def _closed_files(self):
         # Hold the per-account queue lock across process enumeration and

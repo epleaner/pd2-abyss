@@ -83,17 +83,10 @@ class Launcher(tk.Tk):
         self.sharing = tk.BooleanVar(value=install.decisions.initialize())
         switch = ttk.Checkbutton(options, variable=self.sharing, text="Anonymous telemetry",
                                  command=self._toggle_sharing, style="Sharing.TCheckbutton")
-        switch.grid(row=0, column=0, sticky="w")
-        tk.Label(options, text="Shares gameplay data to help balance The Abyss.",
-                 font=body, bg=base, fg="#aaa7a5").grid(row=0, column=1, sticky="w", padx=(8, 0))
-        self.diagnostics = tk.BooleanVar(value=install.diagnostics.initialize())
-        diagnostic_switch = ttk.Checkbutton(options, variable=self.diagnostics, text="Share diagnostics",
-                                            command=self._toggle_diagnostics, style="Sharing.TCheckbutton")
-        diagnostic_switch.grid(row=1, column=0, sticky="nw", pady=(8, 0))
-        tk.Label(options, font=body, bg=base, fg="#aaa7a5", justify="left", wraplength=width - 280,
-                 text="Sends anonymous Gheed and altar events during play and reports abnormal game exits. "
-                      "No raw logs. The server keeps reports for 30 days.").grid(
-                          row=1, column=1, sticky="w", padx=(8, 0), pady=(8, 0))
+        switch.pack(side="left")
+        tk.Label(options, text="Shares gameplay data to help address bugs and balance in the Abyss",
+                 font=body, bg=base, fg="#aaa7a5", wraplength=width - 280,
+                 justify="left").pack(side="left", padx=(8, 0))
         self.folder_hint = tk.Label(self, font=body, bg=base, fg=gold, anchor="w",
                                     justify="left", wraplength=width - 64, padx=32)
         self.folder_hint.pack(fill="x", pady=(0, 16))
@@ -105,8 +98,7 @@ class Launcher(tk.Tk):
         display_switch = ttk.Checkbutton(buttons, variable=self.fullscreen, text="Fullscreen",
                                          command=self._choose_display, style="Sharing.TCheckbutton")
         display_switch.pack(side="right", padx=(10, 16))
-        # Keep diagnostic opt-out available even while Wine waits for the game window.
-        self.controls = (self.folder_entry, self.folder_button, display_switch, switch, self.play_button)
+        self.controls = (self.folder_entry, self.folder_button, display_switch, self.play_button)
         if runtime.is_wine():
             wine_button = ttk.Button(buttons, text="Play in Wine", command=lambda: self.play(wine=True))
             wine_button.pack(side="right", padx=(0, 10))
@@ -232,14 +224,6 @@ class Launcher(tk.Tk):
                                  "setting or clear all queued data. Close other launchers and "
                                  "check folder permissions before restarting.", parent=self)
 
-    def _toggle_diagnostics(self):
-        try:
-            install.diagnostics.configure(self.diagnostics.get())
-        except (OSError, RuntimeError, ValueError):
-            self.diagnostics.set(False)
-            messagebox.showerror("Share diagnostics", "Diagnostics are off for this session. Could not save "
-                                 "the setting. Check folder permissions before restarting.", parent=self)
-
     def show_licenses(self):
         directory = Path(__file__).resolve().parent / "licenses"
         try:
@@ -334,11 +318,9 @@ class Launcher(tk.Tk):
             messagebox.showerror(_TITLE, str(error), parent=self)
             return
         share = self.sharing.get()
-        report_diagnostics = self.diagnostics.get()
         fullscreen = self.display_choice
         self._run(f"Checking for updates and starting {_TITLE}…",
-                  lambda: install.play(folder, wine=wine, share=share, report_diagnostics=report_diagnostics,
-                                       fullscreen=fullscreen),
+                  lambda: install.play(folder, wine=wine, share=share, fullscreen=fullscreen),
                   lambda result: self.status.set(
                       "Choose Single Player, then Enter the Abyss or Return to the Abyss."
                       if result[1] else
