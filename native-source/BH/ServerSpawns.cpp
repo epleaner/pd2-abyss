@@ -2691,7 +2691,6 @@ Chat originalClick = nullptr;
 // Only the pinned offline server's inventory (0x20), belt (0x26), and object (0x13) callbacks are replaced.
 Chat originalUseItem = nullptr;
 Chat originalUseBeltItem = nullptr;
-Chat nativePickup = nullptr;
 std::atomic<bool> hookPairReady{false};
 #include "RoguelikeUberTickets.inc"
 struct ArmedReroll {
@@ -4663,14 +4662,6 @@ json DropForgeToken(void* game, UnitAny* player, unsigned effect,
     }
     altarTokens[effect] = {id};
     TraceAltarTokens(game, player);
-    // Let the native inventory rules place the exact reward before bonus loot
-    // appears. No room (or a busy cursor) leaves the original scroll on the floor.
-    if (player->pInventory && !player->pInventory->pCursorItem) {
-        BYTE packet[13] = {0x16, UNIT_ITEM};
-        memcpy(packet + 5, &id, sizeof(id));
-        nativePickup(game, player, packet, sizeof(packet));
-        TraceAltarTokens(game, player);
-    }
     dropped["effect"] = effect;
     dropped["code"] = std::string(code, 3);
     return dropped;
@@ -12626,19 +12617,6 @@ bool InstallClick(std::string& error) {
     if (!server) { error = "offline server is not loaded"; return false; }
     auto* table = reinterpret_cast<Entry*>(reinterpret_cast<BYTE*>(server) + kPacketTableRva);
     Entry* click = table + 0x13;
-    Entry* pickup = table + 0x16;
-    // S14 replaces the stock 0x16 callback. Preserve its inventory handling.
-    const auto* pd2 = reinterpret_cast<const BYTE*>(GetModuleHandleA("ProjectDiablo.dll"));
-    if (!pd2) { error = "PD2 pickup module unavailable"; return false; }
-    const BYTE* pickupHandler = pd2 + 0x3943E0;
-    const BYTE pickupSignature[] = {0x55,0x8b,0xec,0x83,0xec,0x08,0x53,0x56,0x57,0x8b,0x7d,0x08,0x8b,0xf2};
-    if (!Readable(pickup, sizeof(Entry)) || pickup->flag != 1 ||
-        reinterpret_cast<const BYTE*>(pickup->callback) != pickupHandler ||
-        !Readable(pickupHandler, sizeof(pickupSignature)) ||
-        memcmp(pickupHandler, pickupSignature, sizeof(pickupSignature))) {
-        error = "unrecognized native item pickup callback"; return false;
-    }
-    nativePickup = pickup->callback;
     Entry* use = table + 0x20;
     Entry* beltUse = table + 0x26;
     const BYTE* clickHandler = reinterpret_cast<const BYTE*>(server) + 0xD0910;
