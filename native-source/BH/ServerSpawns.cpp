@@ -4586,6 +4586,17 @@ void DropChaseMaterial(void* game, UnitAny* player, UnitAny* monster,
     const json item = DropRunMisc(game, player, monster, 131, seed, code);
     if (!item.value("ok", false)) ReportRunDropFailure(game, player, item);
 }
+void RewardPosition(char* out, size_t size, UnitAny* player, UnitAny* item) {
+    const bool ground = item && item->dwMode == ITEM_MODE_ON_GROUND &&
+        Readable(item->pItemPath, sizeof(ItemPath));
+    const bool located = player && Readable(player->pPath, sizeof(Path));
+    const int x = ground ? int(item->pItemPath->dwPosX) : -1;
+    const int y = ground ? int(item->pItemPath->dwPosY) : -1;
+    const int px = located ? player->pPath->xPos : -1;
+    const int py = located ? player->pPath->yPos : -1;
+    snprintf(out, size, "x=%d y=%d px=%d py=%d distance_chebyshev=%d",
+        x, y, px, py, ground && located ? (std::max)(abs(x - px), abs(y - py)) : -1);
+}
 struct AltarTokenWatch {
     DWORD id = 0;
     int mode = -1, location = -1;
@@ -4605,10 +4616,11 @@ void TraceAltarTokens(void* game, UnitAny* player) {
         const int location = present && mode == ITEM_MODE_INV_STASH_CUBE_STORE ?
             static_cast<int>(item->pItemData->ItemLocation) : -1;
         if (present && mode == watch.mode && location == watch.location) continue;
-        char detail[128];
-        snprintf(detail, sizeof(detail), "effect=%u token=%lu mode=%d storage=%d owned=%d",
+        char detail[224], position[96]{};
+        if (mode == ITEM_MODE_ON_GROUND) RewardPosition(position, sizeof(position), player, item);
+        snprintf(detail, sizeof(detail), "effect=%u token=%lu mode=%d storage=%d owned=%d %s",
             effect, watch.id, mode, location,
-            present && item->pItemData->pOwnerInventory == player->pInventory);
+            present && item->pItemData->pOwnerInventory == player->pInventory, position);
         AbyssTrace(present ? "altar.token" : "altar.token_missing", player, detail);
         if (!present) watch = {};
         else watch = {watch.id, mode, location};
@@ -14803,9 +14815,11 @@ void RollQuestReward(void* game, DWORD id, unsigned percent, int chestLevel, uns
         0, std::size(eliteRewards) - 1)(random)];
     const json drop = DropRerollConsumable(game, runPlayer, MarketCharacterLevel(),
         static_cast<DWORD>(random()), reward.code);
-    char detail[96];
-    snprintf(detail, sizeof(detail), "code=%.3s item=%lu chance=%u",
-        reward.code, drop.value("item_id", 0ul), percent);
+    char detail[192], position[96]{};
+    const DWORD itemId = drop.value("item_id", 0ul);
+    if (itemId) RewardPosition(position, sizeof(position), runPlayer, FindRolledItem(game, itemId));
+    snprintf(detail, sizeof(detail), "code=%.3s item=%lu chance=%u %s",
+        reward.code, itemId, percent, position);
     AbyssTrace(drop.value("ok", false) ? "quest.dropped" : "quest.failed", runPlayer, detail);
     if (chestLevel) RecordChestBonus(game, runPlayer, chestLevel, index, drop);
     else if (!drop.value("ok", false)) ReportRunDropFailure(game, runPlayer, drop);
@@ -15610,15 +15624,65 @@ bool ProtectedGroundReward(const char* code) {
         if (code[2] == token[2]) return true;
     return false;
 }
+// Client thread only. Never retain a game pointer across frames.
+struct RewardWatch {
+    DWORD id, base;
+    ULONGLONG started;
+    unsigned next = 0;
+    int label = -1;
+};
+static std::vector<RewardWatch> rewardWatches;
+static RewardWatch* WatchedReward(UnitAny* item) {
+    for (auto& watch : rewardWatches)
+        if (watch.id == item->dwUnitId && watch.base == item->dwTxtFileNo) return &watch;
+    return nullptr;
+}
+void ObserveRewardLabel(UnitAny* item, bool nonempty) {
+    auto* watch = WatchedReward(item);
+    if (!watch || watch->label == int(nonempty)) return;
+    watch->label = nonempty;
+    char detail[80];
+    snprintf(detail, sizeof(detail), "reward.label item=%lu nonempty=%d", watch->id, watch->label);
+    WriteAbyssDetail(detail);
+}
+static void SampleGroundRewards() {
+    if (rewardWatches.empty() || !IsGameReady()) return;
+    constexpr unsigned delays[] = {1000, 3000, 10000};
+    const auto now = GetTickCount64();
+    for (size_t i = rewardWatches.size(); i-- > 0;) {
+        auto& watch = rewardWatches[i];
+        const auto elapsed = now - watch.started;
+        if (elapsed < delays[watch.next]) continue;
+        UnitAny* item = D2CLIENT_FindServerSideUnit(watch.id, UNIT_ITEM);
+        if (!item || item->dwType != UNIT_ITEM || item->dwUnitId != watch.id ||
+            item->dwTxtFileNo != watch.base) item = nullptr;
+        char detail[288], position[96];
+        RewardPosition(position, sizeof(position), D2CLIENT_GetPlayerUnit(), item);
+        snprintf(detail, sizeof(detail),
+            "reward.check item=%lu due_ms=%u elapsed_ms=%llu present=%d mode=%d invisible=%d label=%d %s",
+            watch.id, delays[watch.next], elapsed, item != nullptr, item ? int(item->dwMode) : -1,
+            item ? int((item->dwFlags2 & UNITFLAGEX_INVISIBLE) != 0) : -1, watch.label, position);
+        WriteAbyssDetail(detail);
+        // A paused client cannot retroactively observe missed checkpoints.
+        do { ++watch.next; } while (watch.next < std::size(delays) && elapsed >= delays[watch.next]);
+        if (watch.next == std::size(delays)) {
+            watch = rewardWatches.back();
+            rewardWatches.pop_back();
+        }
+    }
+}
 // Filter evaluation runs on arrival and reload, not on every label draw.
 void ShowGroundReward(UnitAny* item, const char* code, bool enabled, unsigned level) {
     if (item->dwMode != ITEM_MODE_ON_GROUND) return;
     const bool hidden = (item->dwFlags2 & UNITFLAGEX_INVISIBLE) != 0;
     item->dwFlags2 &= ~UNITFLAGEX_INVISIBLE;
-    char detail[144];
+    if (!WatchedReward(item))
+        rewardWatches.push_back({item->dwUnitId, item->dwTxtFileNo, GetTickCount64()});
+    char detail[224], position[96];
+    RewardPosition(position, sizeof(position), D2CLIENT_GetPlayerUnit(), item);
     snprintf(detail, sizeof(detail),
-        "reward.client code=%.3s item=%lu filter=%d filter_level=%u restored=%d",
-        code, item->dwUnitId, enabled, level, hidden);
+        "reward.client code=%.3s item=%lu filter=%d filter_level=%u restored=%d %s",
+        code, item->dwUnitId, enabled, level, hidden, position);
     WriteAbyssDetail(detail);
 }
 bool ReplayingCombat(void* game, int area) {
@@ -17814,6 +17878,7 @@ void CloseDistantStash(int level) {
     D2CLIENT_SetUIVar(UI_STASH, 1, 0);
 }
 void SettleRunFrame() {
+    SampleGroundRewards();
     RequestCloakTrace();
     RequestAutomaticEntrance();
     PlayAbyssEntryVoice();
@@ -18066,6 +18131,7 @@ void RestoreRoguelikeZones(bool saveSnapshot) {
     if (saveSnapshot) ForgetRunOwnedObjects();
 }
 void RestoreRoguelikeZones() {
+    rewardWatches.clear();
     // Explicit exit can run before the frame callback. Never access a torn-down player.
     if (IsGameReady() && ObservationTelemetry::MatchesContext(runEpoch, runGame.load(), runPlayer))
         HandleRunDeath(true);

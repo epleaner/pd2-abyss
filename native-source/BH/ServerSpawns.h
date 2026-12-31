@@ -36,6 +36,7 @@ namespace ServerSpawns {
     unsigned TooltipRunDepth();
     bool ProtectedGroundReward(const char* code);
     void ShowGroundReward(UnitAny* item, const char* code, bool enabled, unsigned level);
+    void ObserveRewardLabel(UnitAny* item, bool nonempty);
     void SettleRunFrame();
     void SyncHoveredResistances();
     void DrawBuffTimers(const std::string& directory);

@@ -1023,6 +1023,8 @@ void __fastcall Item::ItemNamePatch(wchar_t* name, UnitAny* pItem, int nameSize)
 	// The game adds the item color code _after_ this ItemNamePatch intercept, so we need to
 	// reduce the total allowed size to account for this
 	wcsncpy_s(name, nameSize, itemName.c_str(), _TRUNCATE);
+	if (pItem->dwMode == ITEM_MODE_ON_GROUND && ServerSpawns::ProtectedGroundReward(code))
+		ServerSpawns::ObserveRewardLabel(pItem, name[0] != 0);
 }
 
 // Path when an item first drops from a monster, chest, etc.
