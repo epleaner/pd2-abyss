@@ -895,6 +895,7 @@ constexpr DWORD kEvilUrnClass = 466;
 bool AttachEvilUrnOperator(BYTE* server);
 constexpr DWORD kImbueAltarClass = 376;
 bool AttachImbueAltarOperator(BYTE* server);
+bool AttachForgeOperator(BYTE* server);
 constexpr DWORD kLegacyWaypointClass = 119;
 bool IsWaypointClass(DWORD id) {
     if (id == kLegacyWaypointClass) return true;
@@ -2658,6 +2659,7 @@ bool InstallChoiceNames(std::string& error) {
         !AttachArmoryRackOperators(gameImage) ||
         !AttachEvilUrnOperator(gameImage) ||
         !AttachImbueAltarOperator(gameImage) ||
+        !AttachForgeOperator(gameImage) ||
         !AttachWaypointOperator(gameImage) ||
         !AttachMalusOperator(gameImage) ||
         !AttachTreasureTowerCasts(gameImage, client) ||
@@ -12222,7 +12224,7 @@ void ContinueRunResume(void* game, UnitAny* player);
 bool SaveRunSnapshot(void* game, UnitAny* player, std::string& error,
     bool liveSave = false, json* departure = nullptr);
 int CompleteForgeChoice(void* game, UnitAny* player, int level,
-    DWORD objectId, std::string& rejectionReason) {
+    DWORD objectId, std::string& rejectionReason, UnitAny* telekinesisTarget = nullptr) {
     rejectionReason.clear();
     auto reject = [&](const std::string& reason) {
         AbyssTrace("altar.rejected", player, "object=" + std::to_string(objectId) + " " + reason);
@@ -12261,7 +12263,7 @@ int CompleteForgeChoice(void* game, UnitAny* player, int level,
         !Readable(object->pObjectPath->pRoom1->pRoom2->pLevel, sizeof(Level)) ||
         object->pObjectPath->pRoom1->pRoom2->pLevel->dwLevelNo !=
             static_cast<DWORD>(level) ||
-        D2COMMON_GetUnitDistance(player, object) >= 9)
+        (telekinesisTarget ? object != telekinesisTarget : D2COMMON_GetUnitDistance(player, object) >= 9))
         return reject("Forge object identity, operation, area, or range mismatch");
     bool owned = false;
     for (size_t index = 0; index < runOwnedObjectCount; ++index) {
@@ -12323,6 +12325,33 @@ int CompleteForgeChoice(void* game, UnitAny* player, int level,
         forge.forgeObjectIds[index] = 0;
     }
     return runError.empty() ? 0 : reject(runError);
+}
+// Telekinesis dispatches the object operator directly, bypassing the click packet.
+ContainerOperate stockForgeOperator = nullptr;
+int __fastcall OperateForge(ContainerOperation* op, int operation) {
+    if (!op || !op->object || op->object->dwTxtFileNo != 193 || op->game != zoneGame)
+        return stockForgeOperator(op, operation);
+    const auto* owner = OwnedContainer(op);
+    if (!owner) return stockForgeOperator(op, operation);
+    if (operation != 28 || !hookPairReady.load() || !op->player || op->player != runPlayer ||
+        op->game != runGame.load() || !ObservationTelemetry::MatchesContext(runEpoch, op->game, op->player) ||
+        !CastingRunSkill(op->player, 43)) return 0;
+    std::string reason;
+    AbyssTrace("altar.telekinesis", op->player, "object=" + std::to_string(owner->unitId));
+    // Settlement removes the selected lectern as well as its alternatives.
+    return CompleteForgeChoice(op->game, op->player, owner->area, owner->unitId,
+        reason, op->object) == 0 ? 1 : 0;
+}
+bool AttachForgeOperator(BYTE* server) {
+    // S14 Patch #2: Lam Esen's Tome, Objects 193, OperateFn 28.
+    auto* slot = reinterpret_cast<ContainerOperate*>(server + 0x107BB8) + 28;
+    const BYTE prefix[] = {0x51,0x53,0x56,0x57,0x8b,0xf9,0x8b,0x1f,0x8b,0x83,0xf4,0x10,0,0};
+    if (!Readable(slot, sizeof(*slot)) || *slot != reinterpret_cast<ContainerOperate>(server + 0xe94c0) ||
+        !Readable(server + 0xe94c0, sizeof(prefix)) ||
+        memcmp(server + 0xe94c0, prefix, sizeof(prefix))) return false;
+    stockForgeOperator = *slot;
+    return DetourAttach(reinterpret_cast<void**>(&stockForgeOperator),
+        reinterpret_cast<void*>(OperateForge)) == NO_ERROR;
 }
 void ResolveForgeInteractionReceipts(DWORD objectId, int result,
     const std::string& failureReason) {
