@@ -14803,6 +14803,10 @@ void RollQuestReward(void* game, DWORD id, unsigned percent, int chestLevel, uns
         0, std::size(eliteRewards) - 1)(random)];
     const json drop = DropRerollConsumable(game, runPlayer, MarketCharacterLevel(),
         static_cast<DWORD>(random()), reward.code);
+    char detail[96];
+    snprintf(detail, sizeof(detail), "code=%.3s item=%lu chance=%u",
+        reward.code, drop.value("item_id", 0ul), percent);
+    AbyssTrace(drop.value("ok", false) ? "quest.dropped" : "quest.failed", runPlayer, detail);
     if (chestLevel) RecordChestBonus(game, runPlayer, chestLevel, index, drop);
     else if (!drop.value("ok", false)) ReportRunDropFailure(game, runPlayer, drop);
 }
@@ -15598,6 +15602,24 @@ int LateMonsterLevel(void* game, int area, int depth, UnitAny* unit, unsigned id
 }
 unsigned TooltipRunDepth() {
     return depthSnapshot.load(std::memory_order_acquire).depth;
+}
+bool ProtectedGroundReward(const char* code) {
+    if (code[0] == 'y') return FindEliteReward(code) != nullptr;
+    if (code[0] != 'f' || code[1] != 'g' || (code[3] && code[3] != ' ')) return false;
+    for (const auto* token : RoguelikeProgression::forgeTokens)
+        if (code[2] == token[2]) return true;
+    return false;
+}
+// Filter evaluation runs on arrival and reload, not on every label draw.
+void ShowGroundReward(UnitAny* item, const char* code, bool enabled, unsigned level) {
+    if (item->dwMode != ITEM_MODE_ON_GROUND) return;
+    const bool hidden = (item->dwFlags2 & UNITFLAGEX_INVISIBLE) != 0;
+    item->dwFlags2 &= ~UNITFLAGEX_INVISIBLE;
+    char detail[144];
+    snprintf(detail, sizeof(detail),
+        "reward.client code=%.3s item=%lu filter=%d filter_level=%u restored=%d",
+        code, item->dwUnitId, enabled, level, hidden);
+    WriteAbyssDetail(detail);
 }
 bool ReplayingCombat(void* game, int area) {
     return game && game == zoneGame && area >= 13 && area <= 254 &&

@@ -34,6 +34,8 @@ namespace ServerSpawns {
     void OnPopulationCompleted(int level);
     void OnWorldPopulationCompleted();
     unsigned TooltipRunDepth();
+    bool ProtectedGroundReward(const char* code);
+    void ShowGroundReward(UnitAny* item, const char* code, bool enabled, unsigned level);
     void SettleRunFrame();
     void SyncHoveredResistances();
     void DrawBuffTimers(const std::string& directory);

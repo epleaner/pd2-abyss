@@ -48,6 +48,7 @@
 #include "../../D2Ptrs.h"
 #include "../../D2Strings.h"
 #include "../../BH.h"
+#include "../../ServerSpawns.h"
 #include "../../D2Stubs.h"
 #include "ItemDisplay.h"
 #include "../../lrucache.hpp"
@@ -960,7 +961,9 @@ void __fastcall Item::ItemNamePatch(wchar_t* name, UnitAny* pItem, int nameSize)
 		UnitItemInfo uInfo;
 		if (!CreateUnitItemInfo(&uInfo, pItem)) {
 			GetItemName(&uInfo, itemName);
-			if (itemName.empty() && LootFilterOverridesForceShow(pItem)) {
+			if (itemName.empty() &&
+				((pItem->dwMode == ITEM_MODE_ON_GROUND && ServerSpawns::ProtectedGroundReward(code))
+					|| LootFilterOverridesForceShow(pItem))) {
 				itemName = name;
 				OrigGetItemName(pItem, itemName, code);
 			}
@@ -1166,6 +1169,10 @@ void Item::ProcessItemPacketFilterRules(UnitItemInfo* uInfo, px9c* pPacket)
 				}
 			}
 		}
+	}
+	if (ServerSpawns::ProtectedGroundReward(uInfo->itemCode)) {
+		ServerSpawns::ShowGroundReward(uInfo->item, uInfo->itemCode,
+			App.lootfilter.enableFilter.value, Item::GetFilterLevel());
 	}
 }
 
