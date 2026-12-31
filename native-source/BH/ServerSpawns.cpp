@@ -5955,8 +5955,14 @@ using EventSpawn = UnitAny* (__fastcall*)(void*, int, int, int, int, int, int);
 EventSpawn originalEventSpawn = nullptr;
 UnitAny* __fastcall SpawnEventMonster(void* game, int area, int x, int y,
     int monster, int mode, int flags) {
-    if (game && game == zoneGame && ServerSpawns::StockBossCombat(area))
+    if (game && game == zoneGame && ServerSpawns::StockBossCombat(area)) {
+        // The one-shot mini roll can pick a peripheral room that unloads
+        // before engagement. Keep the stock event, but place its root nearby.
+        if (((area == 133 && monster == 707) || (area == 134 && monster == 708) ||
+             (area == 135 && monster == 706)) && runPlayer && PortalArea(runPlayer, area))
+            ServerMonsters::PlaceDistantMini(game, runPlayer, area, x, y);
         return RoguelikeUber::OnHell(game, originalEventSpawn, game, area, x, y, monster, mode, flags);
+    }
     return originalEventSpawn(game, area, x, y, monster, mode, flags);
 }
 // D2Game rebuilds attack rating and damage on mode changes, long after

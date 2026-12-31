@@ -52,6 +52,7 @@ nlohmann::json ObserveSnapshot(void* game, UnitAny* serverPlayer, const Request&
 nlohmann::json NaturalCounters();
 nlohmann::json SpawnBane(void* game, UnitAny* player, int level, int monsterLevel, int classId,
     const POINT* placed, unsigned count, bool swept);
+void PlaceDistantMini(void* game, UnitAny* player, int level, int& x, int& y);
 bool BeginArrival(void* game, UnitAny* player, Room1* destination, int x, int y,
     bool combat, std::string& error);
 bool LateMonstersPending();

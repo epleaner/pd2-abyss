@@ -1258,6 +1258,17 @@ Room1* ReserveSpawnRoom(Room1* room, UnitAny* player, UnitAny* urn,
 
 namespace ServerMonsters {
 #include "RoguelikeBaneTiles.inc"
+void PlaceDistantMini(void* game, UnitAny* player, int level, int& x, int& y) {
+    if (gArrival.game != game || gArrival.level != static_cast<DWORD>(level) ||
+        gSpawnFloor.cells.empty()) return;
+    auto* path = player->pPath;
+    if (std::abs(int64_t(x) - path->xPos) <= 16 &&
+        std::abs(int64_t(y) - path->yPos) <= 16) return;
+    std::vector<Tile> tiles;
+    if (!ReserveSpawnRoom(path->pRoom1, player, nullptr, 1, tiles, false, &gArrival)) return;
+    x = tiles.front().x;
+    y = tiles.front().y;
+}
 bool BeginArrival(void* game, UnitAny* player, Room1* destination, int x, int y,
     bool combat, std::string& error) {
     Level* level = destination->pRoom2->pLevel;
