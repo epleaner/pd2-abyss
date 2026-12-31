@@ -747,6 +747,31 @@ bool AttachSanctuaryBank(BYTE* game, HMODULE common) {
     return DetourAttach(reinterpret_cast<void**>(&nativeRoomInTown),
         reinterpret_cast<void*>(SanctuaryBankRoom)) == NO_ERROR;
 }
+// S14 QuestFX schedules delayed monster deaths (event 7, modifier 21).
+// Stop the sweep before either is applied, not the boss's own death callback.
+using QuestDeathSweep = void (__stdcall*)(void*, UnitAny*, int, int, int, int);
+QuestDeathSweep originalQuestDeathSweep = nullptr;
+void __stdcall QuestDeathSweepHook(void* game, UnitAny* source, int radius,
+    int minimum, int maximum, int undeadOnly) {
+    const int area = runStage.load();
+    if (game && game == runGame.load() && area >= 13 && area <= 254 &&
+        zoneSlots[area].configured && BossZone(zoneSlots[area].kind) &&
+        zoneSlots[area].bossFormation.Extras() && source && source->dwType == UNIT_MONSTER &&
+        runBossDefeats[area].Contains(source->dwUnitId)) return;
+    originalQuestDeathSweep(game, source, radius, minimum, maximum, undeadOnly);
+}
+bool AttachQuestDeathSweep(BYTE* server) {
+    BYTE* site = server + 0xea730;
+    constexpr BYTE entry[] = {0x83,0xec,0x64,0x53,0x8b,0x5c,0x24,0x70,0x55,0x8b,0x6c,0x24,0x70};
+    constexpr BYTE modifier[] = {0x6a,0,0x57,0xbb,0x15,0,0,0,0x8b,0xf5,0xe8,0xd9,0x89,0xf3,0xff};
+    constexpr BYTE cleanup[] = {0xc2,0x18,0};
+    if (!Readable(site, 0x1d1 + sizeof(cleanup)) || memcmp(site, entry, sizeof(entry)) ||
+        memcmp(site + 0x198, modifier, sizeof(modifier)) ||
+        memcmp(site + 0x1d1, cleanup, sizeof(cleanup))) return false;
+    originalQuestDeathSweep = reinterpret_cast<QuestDeathSweep>(site);
+    return DetourAttach(reinterpret_cast<void**>(&originalQuestDeathSweep),
+        reinterpret_cast<void*>(QuestDeathSweepHook)) == NO_ERROR;
+}
 // PD2 S14 clears ten shrine lists on map entry. Leave the original lists and
 // expiry events alone for the run player; do not bypass the rest of map setup.
 void* originalMapShrineClear = nullptr;
@@ -2627,6 +2652,7 @@ bool InstallChoiceNames(std::string& error) {
             reinterpret_cast<void*>(NaturalDropHook)) != NO_ERROR ||
         !AttachAutomapOptions(client) ||
         !AttachMapShrineClear() ||
+        !AttachQuestDeathSweep(gameImage) ||
         !AttachSanctuaryBank(gameImage, common) ||
         !AttachCorpseChecks(common) ||
         !AttachArmoryRackOperators(gameImage) ||
