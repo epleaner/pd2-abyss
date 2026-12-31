@@ -142,6 +142,14 @@ const RunOwnedObject* OwnedContainer(ContainerOperation* op) {
     return nullptr;
 }
 
+bool ContainerInReach(ContainerOperation* op, Pending::ZoneKind kind) {
+    if (D2COMMON_GetUnitDistance(op->player, op->object) < 9) return true;
+    // Native Telekinesis checks its own target and range before dispatch.
+    using Kind = Pending::ZoneKind;
+    return (kind == Kind::EvilUrns || kind == Kind::Armory || kind == Kind::Malus) &&
+        CastingRunSkill(op->player, 43);
+}
+
 bool ActiveContainer(ContainerOperation* op, const RunOwnedObject& owner, Pending::ZoneKind kind) {
     const int level = static_cast<int>(owner.area); // bounded by RecordRunOwnedObject
     const ZoneSlot& zone = zoneSlots[level];
@@ -151,7 +159,7 @@ bool ActiveContainer(ContainerOperation* op, const RunOwnedObject& owner, Pendin
         zone.kind == kind && runCleared[level] && runError.empty() &&
         RunOwnedObjectMatches(op->game, owner, op->object) && PortalArea(op->player, level) &&
         ObservationTelemetry::MatchesContext(runEpoch, op->game, op->player) &&
-        D2COMMON_GetUnitDistance(op->player, op->object) < 9;
+        ContainerInReach(op, kind);
 }
 
 template<int ExpectedOperation>
