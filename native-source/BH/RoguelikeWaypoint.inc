@@ -99,7 +99,7 @@ bool EnsureWaypoint(void* game, UnitAny* player, int level) {
         !Readable(server + 0xE1D90, sizeof(signature)) ||
         memcmp(server + 0xE1D90, signature, sizeof(signature)) ||
         !Readable(text, sizeof(ObjectTxt)) || text->nOperateFn != kWaypointOperate ||
-        runOwnedObjectCount == kRunOwnedObjectCapacity) return false;
+        runOwnedObjectCount + 2 > kRunOwnedObjectCapacity) return false;
     Room1* current = D2COMMON_GetRoomFromUnit(player);
     if (!Readable(current, sizeof(Room1)) || !Readable(current->pRoom2, sizeof(Room2))) return false;
     Level* area = current->pRoom2->pLevel;
@@ -136,7 +136,7 @@ bool EnsureWaypoint(void* game, UnitAny* player, int level) {
         choiceNames[id] = std::move(name);
     }
     if (object->dwMode != 2) containerChangeMode(object, 2);
-    const json stash = CreateRunStash(game, level, layout.actorRooms[0], layout.actors[0]);
+    const json stash = CreateRunStash(game, player, level, layout.actorRooms[0], layout.actors[0]);
     if (!stash.value("ok", false)) {
         runError = "activated waypoint stash creation failed";
         AbyssTrace("waypoint.stash_failed", player, runError);

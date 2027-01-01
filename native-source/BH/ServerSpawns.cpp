@@ -9901,6 +9901,9 @@ bool ReleaseSelectedTarget(UnitAny* player) {
 void ForgetRunOwnedObjectAt(size_t index) {
     if (index >= runOwnedObjectCount) return;
     if (IsWaypointClass(runOwnedObjects[index].classId)) ResetWaypointObject();
+    const auto& owned = runOwnedObjects[index];
+    if (owned.classId == kSanctuaryStashClass && runStashIds[owned.area] == owned.unitId)
+        runStashIds[owned.area] = 0;
     for (size_t next = index + 1; next < runOwnedObjectCount; ++next)
         runOwnedObjects[next - 1] = runOwnedObjects[next];
     runOwnedObjects[--runOwnedObjectCount] = {};
@@ -10584,9 +10587,25 @@ void RecoverBossDeaths(void* game, int level) {
         }
     }
 }
-json CreateRunStash(void* game, int level, Room1* room, RunTile tile) {
+json CreateRunStash(void* game, UnitAny* player, int level, Room1* room, RunTile tile) {
+    // Retire every bank with the exits before warp, not after its room may unload.
+    if (runStashIds[level]) {
+        json failure = Failure("run stash already registered");
+        failure["cleanup_uncertain"] = true;
+        return failure;
+    }
+    if (runOwnedObjectCount == kRunOwnedObjectCapacity)
+        return Failure("run stash ownership capacity exhausted");
     json stash = CreateSanctuaryObject(game, room, kSanctuaryStashClass, 0, tile);
-    if (stash.value("ok", false)) runStashIds[level] = stash["object_id"].get<DWORD>();
+    if (!stash.value("ok", false)) return stash;
+    const DWORD id = stash["object_id"].get<DWORD>();
+    UnitAny* bank = FindServerObject(game, id, kSanctuaryStashClass);
+    if (!RecordRunOwnedObject(game, player, bank, level)) {
+        json failure = Failure("run stash ownership uncertain");
+        failure["cleanup_uncertain"] = true;
+        return failure;
+    }
+    runStashIds[level] = id;
     return stash;
 }
 json CreateSanctuaryEvent(void* game, UnitAny* player, int level,
@@ -10608,7 +10627,7 @@ json CreateSanctuaryEvent(void* game, UnitAny* player, int level,
         others.push_back(std::move(shrine));
     }
     json event = well;
-    json stash = CreateRunStash(game, level, room(7), layout.actors[7]);
+    json stash = CreateRunStash(game, player, level, room(7), layout.actors[7]);
     if (!stash.value("ok", false)) return stash;
     event["stash"] = std::move(stash);
     if (!runChestSettled[level][0]) {
@@ -11001,14 +11020,9 @@ json CompleteNonCombatZone(void* game, UnitAny* player, int level,
     if (event.value("ok", false) &&
         (zone.kind == Pending::ZoneKind::Merchant || HasContainerStash(zone.kind))) {
         const unsigned bank = layout.actorCount - 1;
-        json stash = CreateRunStash(game, level, layout.actorRooms[bank], layout.actors[bank]);
+        json stash = CreateRunStash(game, player, level, layout.actorRooms[bank], layout.actors[bank]);
         if (!stash.value("ok", false)) event = std::move(stash);
-        else if (HasContainerStash(zone.kind) && !RecordRunOwnedObject(game, player,
-                FindServerObject(game, runStashIds[level], kSanctuaryStashClass), level)) {
-            // Retire with the racks or forge before the leased rooms unload.
-            event = Failure("event stash ownership uncertain");
-            event["cleanup_uncertain"] = true;
-        } else event["stash"] = std::move(stash);
+        else event["stash"] = std::move(stash);
     }
     if (forge) AbyssTrace("altar.lecterns", player,
         event.value("status", std::string("failed")) + " " + event.value("error", std::string()));

@@ -116,8 +116,6 @@ Action ObjectAction(int source, UnitAny* unit) {
     if (source == 168 && klass >= 589 && klass <= 592) return Action::Remove;
     const auto& chests = runChestIds[source];
     const auto& shrines = runShrineIds[source];
-    if (kind == Kind::Shrine && klass == kSanctuaryStashClass)
-        return id && id == runStashIds[source] ? Action::Remove : Action::Reject;
     if (klass == 397 && (kind == Kind::Chest || kind == Kind::Shrine))
         return id && std::find(chests.begin(), chests.end(), id) != chests.end() ?
             Action::Remove : Action::Reject;
@@ -129,7 +127,7 @@ Action ObjectAction(int source, UnitAny* unit) {
     // Portals and tracked event objects must already have been retired. A
     // restored lookalike with a new GUID is not authority to delete it.
     if (klass == 60 || (kind == Kind::Forge && klass == 193) ||
-        (HasContainerStash(kind) && klass == kSanctuaryStashClass) ||
+        klass == kSanctuaryStashClass ||
         (kind == Kind::Armory && IsArmoryRackClass(klass)) ||
         (kind == Kind::EvilUrns && klass == kEvilUrnClass) ||
         (kind == Kind::Imbue && klass == kImbueAltarClass) ||
